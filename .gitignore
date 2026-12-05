@@ -27,3 +27,13 @@ lectures/lecture_8/pipeline/.env
 
 # Lecture 8 pipeline log (pipeline/logs/ is kept by .gitkeep)
 lectures/lecture_8/pipeline/logs/*.log
+
+*zip
+
+*.env
+# Old versions of lectures, kept locally (not in git)
+backup/
+prompt*
+*.lock
+*solutions
+commit*
