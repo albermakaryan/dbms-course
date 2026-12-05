@@ -11,6 +11,8 @@ dependencies = [
     "polars>=1.44.2",
     "psycopg>=3.3.6",
     "pyarrow>=26.0.1",
+    "pymongo>=4.20.2",
     "python-dotenv>=1.2.4",
+    "redis>=8.2.0",
     "ruff>=0.17.2",
 ]
