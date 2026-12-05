@@ -1,0 +1,3 @@
+-- For each channel: how many orders, how much revenue, the average order value, and its share of all revenue in %? Biggest first. Revenue = completed orders only (cancelled and returned orders earned nothing).
+-- Reads results/raw/order_lines.parquet.
+-- TODO

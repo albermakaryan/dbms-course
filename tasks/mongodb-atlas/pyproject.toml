@@ -1,0 +1,15 @@
+[project]
+name = "mongodb-assignment"
+version = "1.0.0"
+description = "MongoDB assignment: check application data in MongoDB, extract it to Parquet, analyse it with DuckDB"
+requires-python = ">=3.11"
+dependencies = [
+    "duckdb==2.0.1",
+    "marimo==0.25.0",
+    "polars==1.44.2",
+    "pymongo==4.20.2",
+    "python-dotenv==1.2.4",
+]
+
+[tool.uv]
+package = false

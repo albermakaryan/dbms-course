@@ -1,0 +1,5 @@
+{
+  "question": "How many orders are there per channel and status?",
+  "collection": "orders",
+  "pipeline": []
+}

@@ -1,0 +1,5 @@
+{
+  "question": "Is anyone in customers more than once (the same person = the same e-mail address)? Which e-mail addresses, and how many documents each?",
+  "collection": "customers",
+  "pipeline": []
+}

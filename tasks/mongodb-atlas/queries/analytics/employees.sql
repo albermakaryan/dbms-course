@@ -1,0 +1,3 @@
+-- In the shop (in_store orders): how many orders did each employee handle and how much revenue did they bring? Best first. Online orders have no employee: leave them out. Revenue = completed orders only (cancelled and returned orders earned nothing).
+-- Reads results/raw/order_lines.parquet.
+-- TODO

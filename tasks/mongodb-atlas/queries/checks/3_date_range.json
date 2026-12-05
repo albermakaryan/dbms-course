@@ -1,0 +1,5 @@
+{
+  "question": "Which dates does the data cover: the first and the last order date, per channel?",
+  "collection": "orders",
+  "pipeline": []
+}

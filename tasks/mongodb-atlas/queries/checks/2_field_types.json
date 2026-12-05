@@ -1,0 +1,5 @@
+{
+  "question": "Which types (BSON types, $type) do orderTotal and orderDate have, per channel? How many orders of each?",
+  "collection": "orders",
+  "pipeline": []
+}

@@ -1,0 +1,3 @@
+-- How much did we earn each month, from how many orders, and how did each month change compared with the month before, in %? Revenue = completed orders only (cancelled and returned orders earned nothing).
+-- Reads results/raw/order_lines.parquet.
+-- TODO

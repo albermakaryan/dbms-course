@@ -1,0 +1,3 @@
+-- Which are the 3 best-earning products in each category? If products earn exactly the same, don't drop any of them. Revenue = completed orders only (cancelled and returned orders earned nothing).
+-- Reads results/raw/order_lines.parquet.
+-- TODO

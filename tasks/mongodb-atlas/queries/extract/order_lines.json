@@ -1,0 +1,5 @@
+{
+  "question": "One flat document per order line, with real types and no _id: orderID, orderDate (a date), channel, status, customerID, customerName, city, employee (null for online orders), productID, product, category (from products), quantity, unitPrice, discountPct, lineTotal.",
+  "collection": "orders",
+  "pipeline": []
+}
