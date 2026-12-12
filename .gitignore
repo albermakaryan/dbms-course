@@ -28,9 +28,14 @@ lectures/lecture_8/pipeline/.env
 # Lecture 8 pipeline log (pipeline/logs/ is kept by .gitkeep)
 lectures/lecture_8/pipeline/logs/*.log
 
+# Lecture 11: warehouse, lake and lakehouse written by steps/01-04 and the notebook
+lectures/lecture_11/files/*
+!lectures/lecture_11/files/.gitkeep
+
 *zip
 
 *.env
+*.venv
 # Old versions of lectures, kept locally (not in git)
 backup/
 prompt*
