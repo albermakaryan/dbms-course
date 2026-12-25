@@ -13,7 +13,7 @@ A company has both: the shop's database (OLTP) and a warehouse or lakehouse for 
 Warehouse: tables, SQL, managed for you. Lake: cheap files, any format, no transactions. Lakehouse: the lake's files with tables and transactions on top. Many companies have more than one. For an analyst they all end up as SQL on tables.
 
 **3. Why is a load that ran twice not caught by the lake?**
-Because a lake is just a folder. Reading `*.parquet` reads every file there; nothing knows that two files are the same load (3.2: 184,954.24 instead of 157,078.41). A careful job could overwrite the month's folder instead, but readers during the rewrite see half a month, and a failed rewrite leaves it broken. A table format (Iceberg, Delta Lake, DuckLake) makes the reload one transaction; a data test catches the duplicates.
+Because a lake is just a folder. Reading `*.parquet` reads every file there; nothing knows that two files are the same load, and the second one has a random name that gives no hint (3.2: 184,954.24 instead of 157,078.41). A careful job replaces the month's folder instead of appending, so it can run twice (3.2 shows it: 600 orders, 0 duplicates), but readers during the rewrite see half a month, and a failed rewrite leaves it broken. A table format (Iceberg, Delta Lake, DuckLake) makes the reload one transaction; a data test catches the duplicates.
 
 **4. Is DuckLake what companies use?**
 Rarely. It's a simple format (1.0 in April 2026) that runs on a laptop and is easy to look inside, used here to show the idea. At work it is Apache Iceberg (read by Snowflake, BigQuery, AWS, Databricks) or Delta Lake on Databricks; the idea is the same: Parquet files plus a catalog.
@@ -34,7 +34,7 @@ Whatever your company uses. The tool names change; SQL, views, transactions and 
 True, and that's not why companies copy. The reasons: heavy reports take CPU and disk from the shop (load); analysis joins many sources (the shop, MongoDB, files, APIs); the copy can keep history the shop overwrites; analysis wants a star schema in column storage; and analysts don't get access to production (Part 1).
 
 **10. The incremental load ran, but the warehouse still shows the returned order as completed. Why?**
-It copies only orders whose id is new (`NOT IN`); order 1542 isn't new, it changed. The warehouse keeps 157,078.41 while the shop says 155,208.41, with no error (2.3). Fixes: a full reload, loading by "changed since" (an `updated_at` column), or change data capture.
+It copies only orders whose id is new (`NOT IN`); order 1542 isn't new, it changed. The warehouse keeps 157,078.41 while the shop says 155,208.41, with no error (2.3). Fixes: a full reload, a `MERGE` of the rows changed since the last load (the shop needs an `updated_at` column; deleted orders are still missed), or change data capture.
 
 **11. Why doesn't staging filter to completed orders?**
 In dbt's convention staging is one cleaned view per source table: names and types, no joins, no business rules. "Completed only" is a business rule; it lives once, in the mart (`fct_sales`), so another mart can use the same clean rows with another rule (2.2).

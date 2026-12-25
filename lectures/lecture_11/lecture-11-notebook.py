@@ -43,7 +43,9 @@ def _(mo):
         - **raw → staging → marts**: the warehouse's layers: data as loaded → one cleaned view per source table (names, types; no joins, no rules) → joins and business rules, ready for dashboards.
         - **loaded_at / incremental load / full reload**: the time a row was copied / a load that copies only what is new since the last one / a load that copies the whole table again.
         - **Change data capture (CDC)**: loading by reading the source database's own log of changes, so updates and deletes reach the copy too, not only new rows.
+        - **Upsert / `MERGE`**: update the row if the table already has it, insert it if not; `MERGE` is the SQL statement that does it (2.3).
         - **Catalog**: data about the data (metadata): the list of what exists, such as tables, columns and views, not the rows themselves. Every database keeps one (`duckdb_tables()` reads DuckDB's, 2.1). In DuckDB a whole attached database is also called a catalog (`catalog.schema.table`). A lakehouse's catalog lists which files make up each table, version by version (3.3).
+        - **Idempotent** load: a load that can run twice and leave the same result as running once, for example by replacing a month instead of adding to it (3.2).
         - **Data lake**: files (often Parquet) in folders: cheap, any format, but no transactions.
         - **Lakehouse**: a lake's files plus a **catalog** that records which files make up each table, so it gets transactions and versions. Its **table format** is, for example, Apache Iceberg, Delta Lake or DuckLake.
         - **Apache Iceberg / Delta Lake**: the two table formats used at work: Iceberg is read by Snowflake, BigQuery, AWS and Databricks; Delta Lake is Databricks' own. DuckLake (here) is the same idea, small enough for a laptop.
@@ -99,7 +101,7 @@ def _(HERE, PG_DSN, os, shutil, subprocess):
                             capture_output=True, text=True)
     print(_setup.stdout[-200:] or _setup.stderr[-400:])
     for _old in ("warehouse.duckdb", "warehouse.duckdb.wal", "lake", "lakehouse", "lakehouse.ducklake",
-                 "lakehouse.ducklake.wal"):
+                 "lakehouse.ducklake.wal", "december.parquet", "lake_fixed"):
         _path = HERE / "files" / _old
         if _path.is_dir():
             shutil.rmtree(_path)
@@ -130,7 +132,7 @@ def _(PG_DSN, duckdb, psql_like, psycopg, setup_done):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    **How to read the SQL cells:** run them top to bottom. The first line says where a cell runs: **DuckDB**, where `{FILES}` and `{PG_DSN}` are filled in by marimo (a few DuckDB cells hold a short script), or **PostgreSQL (colleague)**, someone else's psql window on the shop's database, used once (2.3) when the shop changes after the load. The box above each cell says what it does and what to look for; the answer comes after the demo. One statement fails **on purpose** (the broken reload in 3.3): that cell is Python, `show_error(connection, SQL)`, which runs the SQL and shows the error in a red box.
+    **How to read the SQL cells:** run them top to bottom. The first line says where a cell runs: **DuckDB**, where `{FILES}` and `{PG_DSN}` are filled in by marimo (a few DuckDB cells hold a short script), or **PostgreSQL (colleague)**, someone else's psql window on the shop's database, used only in 2.3, when the shop changes after the load. The box above each cell says what it does and what to look for; the answer comes after the demo. One statement fails **on purpose** (the broken reload in 3.3): that cell is Python, `show_error(connection, SQL)`, which runs the SQL and shows the error in a red box.
     """)
     return
 
@@ -202,9 +204,9 @@ def _(mo):
     | what it holds | tables inside one database system | files (Parquet, CSV, JSON, images…) | the lake's files + a catalog |
     | who can read it | that system's SQL | any engine that reads the files | any engine that knows the table format |
     | transactions, versions | yes (versions: depends on the product) | **no** | yes |
-    | a load that ran twice | caught by keys or a transaction | **counted twice, no error** | a reload in one transaction replaces |
+    | a load that ran twice | doubled by a plain `INSERT`; `MERGE` or a replace in a transaction is safe | **counted twice, no error** | a reload in one transaction replaces |
     | examples | Snowflake, BigQuery, Redshift | a cloud bucket of Parquet | Iceberg, Delta Lake |
-    | in this lecture | Part 2 (DuckDB file) | 3.1–3.2 (`files/lake/`) | 3.3–3.4 (DuckLake) |
+    | in this lecture | Part 2 (DuckDB file) | 3.1–3.2 (`files/lake/`) | 3.3–3.5 (DuckLake) |
 
     ///
 
@@ -353,7 +355,7 @@ def _(duck_db, mo):
         f"""
         -- DuckDB
         CREATE SCHEMA warehouse.raw;
-        CREATE TABLE warehouse.raw.orders      AS SELECT *, now() AS loaded_at FROM shop.orders;
+        CREATE TABLE warehouse.raw.orders AS SELECT *, now() AS loaded_at FROM shop.orders;
         CREATE TABLE warehouse.raw.order_items AS SELECT *, now() AS loaded_at FROM shop.order_items;
         CREATE TABLE warehouse.raw.products    AS SELECT *, now() AS loaded_at FROM shop.products;
         CREATE TABLE warehouse.raw.customers   AS SELECT *, now() AS loaded_at FROM shop.customers;
@@ -449,16 +451,20 @@ def _(duck_db, mo):
         f"""
         -- DuckDB
         CREATE SCHEMA warehouse.staging;
+
         CREATE VIEW warehouse.staging.stg_orders AS
         SELECT orderID AS order_id, customerID AS customer_id, orderDate AS order_date,
                channel, status, orderTotal AS order_total
         FROM warehouse.raw.orders;
+
         CREATE VIEW warehouse.staging.stg_order_items AS
         SELECT orderID AS order_id, productID AS product_id, quantity, lineTotal AS line_total
         FROM warehouse.raw.order_items;
+
         CREATE VIEW warehouse.staging.stg_products AS
         SELECT productID AS product_id, productName AS product_name, category
         FROM warehouse.raw.products;
+
         CREATE VIEW warehouse.staging.stg_customers AS
         SELECT customerID AS customer_id, city
         FROM warehouse.raw.customers;
@@ -485,15 +491,17 @@ def _(duck_db, mo):
     _df = mo.sql(
         f"""
         -- DuckDB
-        CREATE SCHEMA warehouse.marts;
-        CREATE VIEW warehouse.marts.fct_sales AS
+        CREATE SCHEMA IF NOT EXISTS warehouse.marts;
+
+        CREATE VIEW IF NOT EXISTS warehouse.marts.fct_sales AS
         SELECT o.order_id, o.order_date, o.channel, c.city, p.category, p.product_name, i.quantity, i.line_total
         FROM warehouse.staging.stg_orders o
         JOIN warehouse.staging.stg_order_items i USING (order_id)
         JOIN warehouse.staging.stg_products    p USING (product_id)
         JOIN warehouse.staging.stg_customers   c USING (customer_id)
         WHERE o.status = 'completed';
-        CREATE VIEW warehouse.marts.revenue_by_category AS
+
+        CREATE VIEW IF NOT EXISTS warehouse.marts.revenue_by_category AS
         SELECT category, count(DISTINCT order_id) AS orders, sum(line_total) AS revenue
         FROM warehouse.marts.fct_sales
         GROUP BY category;
@@ -573,6 +581,14 @@ def _(duck_db, mo):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    #### The problem: the shop changes, the copy doesn't
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
     /// details | Colleague: a customer returns order 1542
 
     A laptop, 1,870.00, sold on 11 December. The shop changes the order's status; committed at once.
@@ -619,6 +635,16 @@ def _(duck_db, mo):
         """,
         engine=duck_db
     )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    #### Update 1: new rows only (incremental load)
+
+    Looks for order ids the warehouse doesn't have yet.
+    """)
     return
 
 
@@ -679,6 +705,16 @@ def _(duck_db, mo):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
+    #### Update 2: full load (copy everything again)
+
+    Looks for nothing: empties the copy and fills it again.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
     /// details | DuckDB: a full reload of the orders
 
     Empty the copy and load the whole table again, with a new `loaded_at`; one transaction, so no one ever reads an empty table.
@@ -731,11 +767,130 @@ def _(duck_db, mo):
 
 
 @app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    #### Update 3: changed rows only (`MERGE`)
+
+    Looks for rows that changed since the last load, and updates just those. The unit is a **row**, not a cell: if one value changed, the whole row is copied.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    /// details | Colleague: the shop starts to record when a row changed
+
+    The full reload copied 600 orders to fix one. To copy only what changed, the shop must tell us **what** changed: a column `updated_at`. (A real shop has it from the start and sets it on every change; here we add it for this demo and remove it afterwards.)
+
+    ///
+    """)
+    return
+
+
+@app.cell
 def _(colleague, mo):
     _df = mo.sql(
         f"""
-        -- PostgreSQL (colleague): reset, undo the return
-        UPDATE orders SET status = 'completed' WHERE orderID = 1542
+        -- PostgreSQL (colleague)
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ
+        """,
+        engine=colleague
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    /// details | Colleague: the return was a mistake
+
+    The customer keeps the laptop: order 1542 is `completed` again, and `updated_at` says when that changed. The shop is back at 157,078.41; the warehouse isn't.
+
+    ///
+    """)
+    return
+
+
+@app.cell
+def _(colleague, mo):
+    _df = mo.sql(
+        f"""
+        -- PostgreSQL (colleague)
+        UPDATE orders SET status = 'completed', updated_at = now() WHERE orderID = 1542
+        RETURNING orderID, status, orderTotal, updated_at
+        """,
+        engine=colleague
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    /// details | DuckDB: MERGE, copy only what changed
+
+    An **upsert**: take the orders changed since the last load; if the warehouse has the order, update it, if not, insert it. `RETURNING` lists the rows it touched. How many of the 600?
+
+    ///
+    """)
+    return
+
+
+@app.cell
+def _(duck_db, mo):
+    _df = mo.sql(
+        f"""
+        -- DuckDB
+        CALL postgres_clear_cache();      -- the shop's table has a new column: look again
+
+        MERGE INTO warehouse.raw.orders AS w
+        USING (SELECT * EXCLUDE (updated_at), now() AS loaded_at
+               FROM shop.orders
+               WHERE updated_at > (SELECT max(loaded_at) FROM warehouse.raw.orders)) AS s   -- changed since the last load
+        ON w.orderID = s.orderID
+        WHEN MATCHED     THEN UPDATE      -- we have this order: overwrite it
+        WHEN NOT MATCHED THEN INSERT      -- a new order: add it
+        RETURNING merge_action, orderID, status, orderTotal, loaded_at
+        """,
+        engine=duck_db
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    /// details | DuckDB: shop vs warehouse after the MERGE
+
+    One row copied. Is the number right?
+
+    ///
+    """)
+    return
+
+
+@app.cell
+def _(duck_db, mo):
+    _df = mo.sql(
+        f"""
+        -- DuckDB
+        SELECT 'after the MERGE' AS moment,
+               (SELECT sum(orderTotal) FROM shop.orders WHERE status = 'completed')            AS shop_revenue,
+               (SELECT sum(orderTotal) FROM warehouse.raw.orders WHERE status = 'completed') AS warehouse_revenue,
+               (SELECT max(loaded_at) FROM warehouse.raw.orders)                             AS loaded_at
+        """,
+        engine=duck_db
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(colleague, mo):
+    _df = mo.sql(
+        f"""
+        -- PostgreSQL (colleague): reset, remove the demo's column
+        ALTER TABLE orders DROP COLUMN IF EXISTS updated_at
         """,
         engine=colleague
     )
@@ -746,11 +901,19 @@ def _(colleague, mo):
 def _(duck_db, mo):
     _df = mo.sql(
         f"""
-        -- DuckDB: reset, undo the return in the warehouse
-        UPDATE warehouse.raw.orders SET status = 'completed' WHERE orderID = 1542
+        -- DuckDB: reset, forget the removed column
+        CALL postgres_clear_cache()
         """,
         engine=duck_db
     )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    #### The three updates compared
+    """)
     return
 
 
@@ -768,9 +931,17 @@ def _(mo):
     | after the load | 157,078.41 | 157,078.41: the copy is complete |
     | order 1542 returned | **155,208.41** | **157,078.41** |
     | after the incremental load | 155,208.41 | **157,078.41**: 0 rows copied, `loaded_at` unchanged |
-    | after a full reload | 155,208.41 | 155,208.41 |
+    | after a full reload | 155,208.41 | 155,208.41: 600 rows copied |
+    | the return is cancelled | **157,078.41** | **155,208.41** |
+    | after the `MERGE` | 157,078.41 | 157,078.41: **1 row** copied |
 
-    Between loads the shop and the warehouse disagree, **with no error**: the materialized view's question (Lecture 10, 2.6) again. Worse, the incremental load *ran* and still missed the return: it looks for new ids, and 1542 isn't new, it **changed**. Real pipelines therefore load what *changed since* the last load (the source needs an `updated_at` column), or read the database's own log of changes (**change data capture**, CDC); a small table can simply be reloaded in full. For the analyst: **revenue that is too high, with no error**, until the next full reload. On a dashboard, show `loaded_at` next to the number.
+    Between loads the shop and the warehouse disagree, **with no error**: the materialized view's question (Lecture 10, 2.6) again. Worse, the incremental load *ran* and still missed the return: it looks for new ids, and 1542 isn't new, it **changed**. Three loads that do catch it:
+
+    - **Full reload**: copy everything again. Simple and right; fine for a small table, slow for a huge one.
+    - **`MERGE` on `updated_at`** (an upsert): copy only what changed since the last load. It trusts the shop to set `updated_at` on every change, and it never sees a **deleted** order: a row that is gone has no `updated_at`.
+    - **Change data capture** (CDC): read the database's own log of changes, deletes too.
+
+    For the analyst, a load that misses changes means **revenue that is too high, with no error**. On a dashboard, show `loaded_at` next to the number.
     """)
     return
 
@@ -803,7 +974,7 @@ def _(mo):
 
     ///
 
-    **The demo:** 3.1 builds a lake from the shop's orders, 3.2 runs one load twice and watches the lake count December twice; 3.3 does the same reload in a lakehouse, 3.4 goes back to an older version. (In detail, with every step's SQL and output: `part-3-lake-lakehouse.md`.)
+    **The demo:** 3.1 builds a lake from the shop's orders, 3.2 runs one load twice, watches the lake count December twice, repairs it, and tries a transaction on a plain file; 3.3 does the same reload in a lakehouse, 3.4 goes back to an older version, 3.5 loads the whole shop. (In detail, with every step's SQL and output: `part-3-lake-lakehouse.md`.)
     """)
     return
 
@@ -874,7 +1045,7 @@ def _(mo):
 
     ### 3.2 Trap: a load that ran twice
 
-    The December load timed out, so a colleague ran it again:
+    Every night a scheduled job loads December. Tonight it wrote its file, but the connection dropped before it could report "done". The scheduler sees a failed job and does what it is set up to do: **it runs the job again**. Nobody typed anything.
     """)
     return
 
@@ -882,9 +1053,9 @@ def _(mo):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    /// details | DuckDB: the retry
+    /// details | DuckDB: the scheduler runs the December load again
 
-    A second December file, next to the first one.
+    The job adds (`APPEND`) December's orders to the lake. DuckDB gives the new file a random name, so it can't clash with a file that is already there. The job reports success.
 
     ///
     """)
@@ -896,8 +1067,9 @@ def _(FILES, duck_db, mo):
     _df = mo.sql(
         f"""
         -- DuckDB
-        COPY (SELECT * FROM shop.orders WHERE strftime(orderDate, '%Y-%m') = '2024-12')
-        TO '{FILES}/lake/order_month=2024-12/data_retry.parquet' (FORMAT parquet)
+        COPY (SELECT *, strftime(orderDate, '%Y-%m') AS order_month
+              FROM shop.orders WHERE strftime(orderDate, '%Y-%m') = '2024-12')
+        TO '{FILES}/lake' (FORMAT parquet, PARTITION_BY (order_month), APPEND)
         """,
         engine=duck_db
     )
@@ -935,7 +1107,7 @@ def _(mo):
     mo.md(r"""
     /// details | DuckDB: what's in the folders now?
 
-    One row per file, with its number of orders.
+    One row per file, with its number of orders. Look at December: does either name say "duplicate"?
 
     ///
     """)
@@ -966,10 +1138,298 @@ def _(DIAGRAMS, mo):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    **686 orders, 184,954.24**: December (86 orders, 27,875.83) is counted twice, with no error. A folder of files has no idea what a "load" is; reading `*.parquet` reads every file that is there. (The folder names still help: a filter on `order_month` reads only December's folder, as in Lecture 8; but both December files are in it.)
+    **686 orders, 184,954.24**: December (86 orders, 27,875.83) is counted twice, with no error. A folder of files has no idea what a "load" is; reading `*.parquet` reads every file that is there. (The folder names still help: a filter on `order_month` reads only December's folder, as in Lecture 8; but both December files are in it.) The second file's random name (yours differs) gives no hint that it is a copy.
 
-    To be fair to the lake: a careful job **overwrites** December's folder instead of adding a file, and the duplicate is gone. But while it rewrites, anyone reading sees December half-written or missing; and if the job fails half-way, December stays broken. What the lake lacks is not care, it's a `COMMIT`.
+    The mistake is `APPEND` in a job that can run twice. Without it DuckDB refuses to write into a folder that already has files (`Directory … is not empty!`).
 
+    #### How to avoid it
+
+    First **find** it, then load in a way that can safely run twice.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    /// details | DuckDB: find the duplicates
+
+    An order id should appear once. How many rows are too many?
+
+    ///
+    """)
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    _df = mo.sql(
+        f"""
+        -- DuckDB
+        SELECT count(*) AS orders, count(DISTINCT orderID) AS different_orders,
+               count(*) - count(DISTINCT orderID) AS duplicates,
+               sum(orderTotal) FILTER (WHERE status = 'completed') AS completed_revenue
+        FROM read_parquet('{FILES}/lake/*/*.parquet', hive_partitioning = true)
+        """,
+        engine=duck_db
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    /// details | DuckDB: a copy of the broken lake, to repair
+
+    The copy has the duplicates too. (We keep the broken lake: Part 5 tests it.)
+
+    ///
+    """)
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    _df = mo.sql(
+        f"""
+        -- DuckDB
+        COPY (SELECT * FROM read_parquet('{FILES}/lake/*/*.parquet', hive_partitioning = true))
+        TO '{FILES}/lake_fixed' (FORMAT parquet, PARTITION_BY (order_month))
+        """,
+        engine=duck_db
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    /// details | DuckDB: the safe job, replace December's folder
+
+    `OVERWRITE` empties the folder it writes to, here only `order_month=2024-12`, and writes it again. (`PER_THREAD_OUTPUT` tells DuckDB that the target is a folder, not one file.)
+
+    ///
+    """)
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    _df = mo.sql(
+        f"""
+        -- DuckDB
+        COPY (SELECT * FROM shop.orders WHERE strftime(orderDate, '%Y-%m') = '2024-12')
+        TO '{FILES}/lake_fixed/order_month=2024-12' (FORMAT parquet, PER_THREAD_OUTPUT, OVERWRITE)
+        """,
+        engine=duck_db
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    /// details | DuckDB: the scheduler runs it again
+
+    Exactly the same job, a second time.
+
+    ///
+    """)
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    _df = mo.sql(
+        f"""
+        -- DuckDB: the same job, again
+        COPY (SELECT * FROM shop.orders WHERE strftime(orderDate, '%Y-%m') = '2024-12')
+        TO '{FILES}/lake_fixed/order_month=2024-12' (FORMAT parquet, PER_THREAD_OUTPUT, OVERWRITE)
+        """,
+        engine=duck_db
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    /// details | DuckDB: the same check
+
+    Two more runs of the December load. How many duplicates now?
+
+    ///
+    """)
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    _df = mo.sql(
+        f"""
+        -- DuckDB
+        SELECT count(*) AS orders, count(DISTINCT orderID) AS different_orders,
+               count(*) - count(DISTINCT orderID) AS duplicates,
+               sum(orderTotal) FILTER (WHERE status = 'completed') AS completed_revenue
+        FROM read_parquet('{FILES}/lake_fixed/*/*.parquet', hive_partitioning = true)
+        """,
+        engine=duck_db
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    **600 orders, 0 duplicates, 157,078.41**: the old duplicate is gone, and the second run added nothing.
+
+    | Rule | Why |
+    |---|---|
+    | **Replace, don't append** | one run = one month's folder, emptied and written again; a second run gives the same result |
+    | **Check after every load** | `count(*)` must equal `count(DISTINCT orderID)`, and the total must match the source (Part 5) |
+    | **Use a table, not a folder, when it matters** | a lakehouse does the replace in one transaction (3.3); in a warehouse, `MERGE` by `orderID` updates instead of adding (2.3) |
+
+    A job that can run twice and leave the same result as running once is called **idempotent**. Schedulers retry by themselves, so ask for it in every load.
+
+    **Careful with `OVERWRITE`:** point it at **December's folder**, as here. With `PARTITION_BY` and the whole lake as the target, DuckDB first deletes **every month**, and only December is left.
+
+    One weakness remains: while the folder is being replaced, a reader can see December missing or half-written, and if the job fails half-way, it stays that way. Could a transaction protect us?
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    #### Can a transaction fix it? Not on plain files
+
+    In Lecture 10, `ROLLBACK` undid a half-finished change. **Does it also undo a file?** Write December's 86 orders to a table and to a file, count both, `ROLLBACK`, count again.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    /// details | DuckDB: BEGIN, then write to a table and to a file
+
+    No `COMMIT` yet.
+
+    ///
+    """)
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    _df = mo.sql(
+        f"""
+        -- DuckDB
+        CREATE OR REPLACE TABLE december_table AS SELECT * FROM shop.orders LIMIT 0;   -- empty
+
+        BEGIN;
+        INSERT INTO december_table SELECT * FROM shop.orders WHERE month(orderDate) = 12;
+        COPY (SELECT * FROM shop.orders WHERE month(orderDate) = 12) TO '{FILES}/december.parquet' (FORMAT parquet)
+        """,
+        engine=duck_db
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    /// details | DuckDB: count, between BEGIN and ROLLBACK
+
+    Both written?
+
+    ///
+    """)
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    _df = mo.sql(
+        f"""
+        -- DuckDB
+        SELECT 'table' AS place, count(*) AS orders FROM december_table
+        UNION ALL
+        SELECT 'file', count(*) FROM read_parquet('{FILES}/december.parquet')
+        """,
+        engine=duck_db
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    /// details | DuckDB: ROLLBACK
+
+    Undo everything since `BEGIN`.
+
+    ///
+    """)
+    return
+
+
+@app.cell
+def _(duck_db, mo):
+    _df = mo.sql(
+        f"""
+        -- DuckDB
+        ROLLBACK
+        """,
+        engine=duck_db
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    /// details | DuckDB: the same count, after ROLLBACK
+
+    Both undone?
+
+    ///
+    """)
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    _df = mo.sql(
+        f"""
+        -- DuckDB
+        SELECT 'table' AS place, count(*) AS orders FROM december_table
+        UNION ALL
+        SELECT 'file', count(*) FROM read_parquet('{FILES}/december.parquet')
+        """,
+        engine=duck_db
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    | | the table | the Parquet file |
+    |---|---|---|
+    | between `BEGIN` and `ROLLBACK` | 86 | 86 |
+    | after `ROLLBACK` | **0** | **86** |
+
+    `BEGIN` and `ROLLBACK` ran with no error, and did nothing for the file. A transaction protects only what the **database keeps track of**: its own tables. `COPY … TO` hands the file to the file system, outside the database; from then on anyone can read it, and no one remembers that it belonged to a transaction. (There is no `UPDATE` or `DELETE` on a Parquet file either: to change one row, you write the file again.)
+
+    So the fix is to make the database keep track of the files: a list that says which files count, changed only by `COMMIT`. That list is the **catalog**, and files + catalog = a lakehouse.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
     ### 3.3 The lakehouse: the same files, plus a catalog
 
     Now the same orders in a lakehouse: Parquet files again, plus a **catalog** (here DuckLake, which is easy to look inside; at work **Apache Iceberg**, read by Snowflake, BigQuery, AWS and Databricks, or **Delta Lake** on Databricks). Then the reload from 3.2, as a transaction.
@@ -1560,7 +2020,7 @@ def _(mo):
     mo.md(r"""
     /// details | DuckDB: read the table as it was
 
-    Two ways to say *when*: a time (how analysts ask: "as of this morning") or a version number from `snapshots()`.
+    Two ways to say *when*: a time (how analysts ask: "as of this morning") or a version number from `snapshots()`. The last row is the table now, to compare.
 
     ///
     """)
@@ -1578,6 +2038,9 @@ def _(duck_db, mo):
         UNION ALL
         SELECT 'AT (VERSION => 2)', count(*), sum(orderTotal) FILTER (WHERE status = 'completed')
         FROM lakehouse.orders AT (VERSION => 2)
+        UNION ALL
+        SELECT 'now, after the mistake', count(*), coalesce(sum(orderTotal) FILTER (WHERE status = 'completed'), 0)
+        FROM lakehouse.orders
         """,
         engine=duck_db
     )
@@ -1682,6 +2145,170 @@ def _(DIAGRAMS, mo):
 def _(mo):
     mo.md(r"""
     After the mistake only **71** orders are left; the table as of `before_mistake`, which is version 2, still has **600 / 157,078.41**, and copying from it restores the table. At work it reads the same: Snowflake writes `AT (TIMESTAMP => …)`, BigQuery `FOR SYSTEM_TIME AS OF …`, Iceberg in Spark `TIMESTAMP AS OF …`. The rolled-back reload left **no version at all**. How it works: the catalog keeps, for each version, the list of Parquet files that make up the table; files are never changed, deletes go into small *delete files*. An old version is an old list of files. The last catalog query shows it: three files hold 1,215 rows, the delete files remove 615, and 600 are the table.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### 3.5 The whole shop in the lakehouse
+
+    So far the lakehouse held one table, enough to show commits and versions. A real one holds them all. Add the other three tables, then the same marts as in the warehouse (2.2). Will the numbers agree?
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    /// details | DuckDB: three more tables, one transaction
+
+    All three tables appear together, or none of them.
+
+    ///
+    """)
+    return
+
+
+@app.cell
+def _(duck_db, mo):
+    _df = mo.sql(
+        f"""
+        -- DuckDB
+        BEGIN;
+        CREATE TABLE lakehouse.order_items AS SELECT * FROM shop.order_items;
+        CREATE TABLE lakehouse.products    AS SELECT * FROM shop.products;
+        CREATE TABLE lakehouse.customers   AS SELECT * FROM shop.customers;
+        COMMIT
+        """,
+        engine=duck_db
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    /// details | DuckDB: what is in the lakehouse now?
+
+    The same four tables as the warehouse's `raw`. Compare with 2.1: 600 orders, 965 lines, 37 products, 30 customers.
+
+    ///
+    """)
+    return
+
+
+@app.cell
+def _(duck_db, mo):
+    _df = mo.sql(
+        f"""
+        -- DuckDB
+        SELECT 'orders' AS table_name, count(*) AS rows FROM lakehouse.orders
+        UNION ALL SELECT 'order_items', count(*) FROM lakehouse.order_items
+        UNION ALL SELECT 'products', count(*) FROM lakehouse.products
+        UNION ALL SELECT 'customers', count(*) FROM lakehouse.customers
+        """,
+        engine=duck_db
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    /// details | DuckDB: how many versions did that make?
+
+    Version 4 was the restore in 3.4. Three new tables: three versions, or one?
+
+    ///
+    """)
+    return
+
+
+@app.cell
+def _(duck_db, mo):
+    _df = mo.sql(
+        f"""
+        -- DuckDB
+        SELECT snapshot_id, changes
+        FROM lakehouse.snapshots()
+        WHERE snapshot_id >= 4
+        ORDER BY snapshot_id
+        """,
+        engine=duck_db
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    /// details | DuckDB: the marts, with the same rules as the warehouse
+
+    The same joins and the same rule (`completed` only) as in 2.2, reading `lakehouse` instead of `warehouse`. To keep it short there is no staging layer, and the views go into the default schema, `main`.
+
+    ///
+    """)
+    return
+
+
+@app.cell
+def _(duck_db, mo):
+    _df = mo.sql(
+        f"""
+        -- DuckDB
+        CREATE OR REPLACE VIEW lakehouse.main.fct_sales AS
+        SELECT o.orderID AS order_id, o.orderDate AS order_date, o.channel, c.city, p.category,
+               p.productName AS product_name, i.quantity, i.lineTotal AS line_total
+        FROM lakehouse.main.orders o
+        JOIN lakehouse.main.order_items i USING (orderID)
+        JOIN lakehouse.main.products    p USING (productID)
+        JOIN lakehouse.main.customers   c USING (customerID)
+        WHERE o.status = 'completed';
+
+        CREATE OR REPLACE VIEW lakehouse.main.revenue_by_category AS
+        SELECT category, count(DISTINCT order_id) AS orders, sum(line_total) AS revenue
+        FROM lakehouse.main.fct_sales
+        GROUP BY category
+        """,
+        engine=duck_db
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    /// details | DuckDB: warehouse vs lakehouse, category by category
+
+    One query reads both. Look at `difference`.
+
+    ///
+    """)
+    return
+
+
+@app.cell
+def _(duck_db, mo):
+    _df = mo.sql(
+        f"""
+        -- DuckDB
+        SELECT category, w.revenue AS warehouse_revenue, l.revenue AS lakehouse_revenue,
+               w.revenue - l.revenue AS difference
+        FROM warehouse.marts.revenue_by_category w
+        FULL JOIN lakehouse.main.revenue_by_category l USING (category)
+        ORDER BY warehouse_revenue DESC
+        """,
+        engine=duck_db
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    The same four tables, the same rules, the same revenue: **157,078.41** in both, and no category differs. Three tables loaded in one transaction made **one** version, so nobody could read new order lines next to missing products. For the analyst the SQL is the same in both; what differs is where the data lives: inside one database file (`warehouse.duckdb`), or in open Parquet files plus a catalog.
     """)
     return
 
@@ -1861,7 +2488,53 @@ def _(mo):
 def _(mo):
     mo.md(r"""
     ---
-    ## 6. The one idea to leave the room with
+    ## 6. Warehouse, lake or lakehouse: which one, and when?
+
+    You have now seen all three. Side by side:
+
+    | | Data warehouse | Data lake | Lakehouse |
+    |---|---|---|---|
+    | **In one line** | a database built for analysis | a folder of files | a lake's files + a catalog |
+    | **Why it's used** | numbers everyone agrees on, quick to query | keep everything, cheaply, before knowing what it's for | tables you can trust, on cheap open files |
+    | **What goes in** | tables, cleaned and modelled | anything: Parquet, CSV, JSON, images, logs | mostly tables, stored as Parquet; other files can sit next to them |
+    | **Who uses it most** | analysts, dashboards, finance | data engineers, data scientists | all of them, on the same data |
+    | **How you read it** | SQL, in that system | any tool that reads files | SQL or Python, in any tool that knows the table format |
+    | **Changing one row** | `UPDATE`, `MERGE` | rewrite the file | `UPDATE`, `MERGE` |
+    | **A load fails half-way** | `ROLLBACK` | half the files may stay | `ROLLBACK` |
+    | **A load runs twice** | replace in a transaction, or `MERGE`; a plain `INSERT` doubles it | an append doubles it, with no error (3.2) | as in a warehouse |
+    | **Older versions** | depends on the product | no, unless you keep copies | yes, time travel (3.4) |
+    | **Main weakness** | data must be loaded and modelled first; images and video don't fit well | nobody guards quality: it can become a "data swamp" | more parts to set up and look after |
+    | **Examples** | Snowflake, BigQuery, Redshift | Amazon S3 or Google Cloud Storage with files | Iceberg or Delta Lake tables, e.g. on Databricks |
+    | **In this lecture** | Part 2 | 3.1–3.2 | 3.3–3.5 |
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### When to use which
+
+    | If the situation is… | Start with |
+    |---|---|
+    | dashboards and monthly reports from the shop's tables | a **warehouse** |
+    | a small company with one database and a few reports | **none yet**: views in PostgreSQL (Lecture 10) may be enough |
+    | years of logs, images or raw exports, "we may need them later" | a **lake** |
+    | big tables that SQL, Python and machine learning all read, and that get corrected | a **lakehouse** |
+    | files already in a lake, and reports that keep going wrong | a **lakehouse**: add a table format to the tables that matter |
+
+    **Don't count on a primary key to stop duplicates.** The shop's PostgreSQL refuses a second order 1542. Snowflake (standard tables), BigQuery and Databricks let you *declare* a primary key but **don't enforce** it. That is why Part 5 tests for duplicates.
+
+    The borders are blurring: Snowflake and BigQuery can also read Iceberg tables, and many companies use a lake *and* a warehouse. So ask less "which one is it?" and more "how is it loaded, and as of when?"
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ---
+    ## 7. The one idea to leave the room with
 
     | Where | What protects the number |
     |---|---|

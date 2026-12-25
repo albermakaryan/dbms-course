@@ -14,7 +14,7 @@
 | who can read it | that system's SQL | any engine that reads the files | any engine that understands the table format |
 | transactions | yes | **no** | yes |
 | versions / time travel | depends on the product | no | yes |
-| a load that ran twice | caught by keys or transactions | **counted twice, no error** (unless the job overwrites carefully) | a reload in one transaction replaces, not doubles |
+| a load that ran twice | doubled by a plain `INSERT` (Snowflake, BigQuery and Databricks don't enforce primary keys[^keys]); `MERGE` or a replace in a transaction is safe | **counted twice, no error** (unless the job overwrites carefully) | a reload in one transaction replaces, not doubles |
 | a reader during a reload | sees the old data | **sees the half-written folder** | sees the old data until `COMMIT` |
 | examples | Snowflake, BigQuery, Redshift, Databricks; here DuckDB | cloud storage full of Parquet; here `files/lake/` | Apache Iceberg, Delta Lake; here DuckLake |
 
@@ -76,11 +76,12 @@ Complete: the same numbers as the shop's database.
 
 ### 3.2 The trap: a load that ran twice
 
-The December load timed out, so a colleague ran it again. The first file was already written, so now there are two:
+Every night a scheduled job loads December. Tonight it wrote its file, but the connection dropped before it could report "done". The scheduler sees a failed job and runs it again, automatically; nobody typed anything. The job **appends**: DuckDB gives the new file a random name, so that it can't clash with one already there.[^append]
 
 ```sql
-COPY (SELECT * FROM shop.orders WHERE strftime(orderDate, '%Y-%m') = '2024-12')
-TO 'files/lake/order_month=2024-12/data_retry.parquet' (FORMAT parquet);
+COPY (SELECT *, strftime(orderDate, '%Y-%m') AS order_month
+      FROM shop.orders WHERE strftime(orderDate, '%Y-%m') = '2024-12')
+TO 'files/lake' (FORMAT parquet, PARTITION_BY (order_month), APPEND);
 ```
 
 The same query as before:
@@ -105,12 +106,76 @@ order_month=2024-02/data_0.parquet        33
 …
 order_month=2024-11/data_0.parquet        73
 order_month=2024-12/data_0.parquet        86
-order_month=2024-12/data_retry.parquet    86     <- the retry
+order_month=2024-12/ce88c4ae-366a-4b3b-ae09-e5e38d92abed.parquet    86
 ```
 
-13 files: twelve months plus the retry.
+13 files: twelve months plus the second run of December. Its random name (yours differs, and may sort before `data_0`) gives no hint that it is a copy.
 
-**To be fair to the lake:** a careful job **overwrites** December's folder instead of adding a file, and the duplicate is gone. What it can't avoid: while it rewrites, anyone reading sees December half-written or missing; and if the job fails half-way, December stays broken until someone notices. The lake lacks a `COMMIT`, not care.
+The mistake is `APPEND` in a job that can run twice. Without it, DuckDB refuses to write into a folder that already has files: `Directory … is not empty! Enable OVERWRITE option to overwrite files`.
+
+#### How to avoid it
+
+First **find** it. An order id should appear once:
+
+```sql
+SELECT count(*) AS orders, count(DISTINCT orderID) AS different_orders,
+       count(*) - count(DISTINCT orderID) AS duplicates,
+       sum(orderTotal) FILTER (WHERE status = 'completed') AS completed_revenue
+FROM read_parquet('files/lake/*/*.parquet', hive_partitioning = true);
+```
+
+| orders | different_orders | duplicates | completed_revenue |
+|---|---|---|---|
+| 686 | 600 | **86** | 184,954.24 |
+
+Then load in a way that can safely run twice: **replace** December's folder instead of adding to it. The demo works on a copy of the broken lake, `files/lake_fixed/`, because Part 5 tests the broken one:
+
+```sql
+COPY (SELECT * FROM shop.orders WHERE strftime(orderDate, '%Y-%m') = '2024-12')
+TO 'files/lake_fixed/order_month=2024-12' (FORMAT parquet, PER_THREAD_OUTPUT, OVERWRITE);
+```
+
+Run it twice, and the check says **600 orders, 0 duplicates, 157,078.41**.
+
+| Rule | Why |
+|---|---|
+| **Replace, don't append** | one run = one month's folder, emptied and written again; a second run gives the same result |
+| **Check after every load** | `count(*)` must equal `count(DISTINCT orderID)`, and the total must match the source (Part 5) |
+| **Use a table, not a folder, when it matters** | a lakehouse does the replace in one transaction (3.3); in a warehouse, `MERGE` by `orderID` updates instead of adding (2.3) |
+
+A job that can run twice and leave the same result as running once is called **idempotent**. Schedulers retry by themselves, so ask for it in every load.
+
+**Careful with `OVERWRITE`:** point it at **December's folder**, as here. With `PARTITION_BY` and the whole lake as the target, DuckDB first deletes **every month**, and only December is left.[^append]
+
+One weakness remains: while the folder is being replaced, a reader can see December missing or half-written, and if the job fails half-way, it stays that way. Could a transaction protect us?
+
+#### Can a transaction fix it? Not on plain files
+
+One transaction writes December's 86 orders to two places, a DuckDB table and a Parquet file:
+
+```sql
+CREATE OR REPLACE TABLE december_table AS SELECT * FROM shop.orders LIMIT 0;   -- empty
+
+BEGIN;
+INSERT INTO december_table SELECT * FROM shop.orders WHERE month(orderDate) = 12;
+COPY (SELECT * FROM shop.orders WHERE month(orderDate) = 12) TO 'files/december.parquet' (FORMAT parquet);
+
+SELECT 'table' AS place, count(*) AS orders FROM december_table
+UNION ALL
+SELECT 'file', count(*) FROM read_parquet('files/december.parquet');
+
+ROLLBACK;
+-- and the same count again
+```
+
+| | the table | the Parquet file |
+|---|---|---|
+| between `BEGIN` and `ROLLBACK` | 86 | 86 |
+| after `ROLLBACK` | **0** | **86** |
+
+`BEGIN` and `ROLLBACK` ran with no error, and did nothing for the file. A transaction protects only what the **database keeps track of**: its own tables. `COPY … TO` hands the file to the file system, outside the database; from then on anyone can read it, and no one remembers that it belonged to a transaction. (There is no `UPDATE` or `DELETE` on a Parquet file either: to change one row, you write the file again.)
+
+So the fix is to make the database keep track of the files: a list that says which files count, changed only by `COMMIT`. That list is the **catalog**, and files + catalog = a lakehouse.
 
 #### What the folder names buy you: pruning (step file only)
 
@@ -129,12 +194,12 @@ Function: READ_PARQUET
 File Filters: order_month = '2024-12'
 Scanning Files: 2/13
 Total Files Read: 2
-Filename(s): files/lake/order_month=2024-12/data_0.parquet, files/lake/order_month=2024-12/data_retry.parquet
+Filename(s): files/lake/order_month=2024-12/data_0.parquet, files/lake/order_month=2024-12/ce88c4ae-366a-4b3b-ae09-e5e38d92abed.parquet
 Row Groups Scanned: 2 / 2
 172 rows
 ```
 
-Only December's folder is read: cheap and fast. But notice the **2**: both December files are read, because nothing tells the engine that one of them is a retry. (Notebook diagram *The folder name is the column*.)
+Only December's folder is read: cheap and fast. But notice the **2**: both December files are read, because nothing tells the engine that one of them is a second run of the same load. (Notebook diagram *The folder name is the column*.)
 
 ---
 
@@ -245,6 +310,7 @@ FROM lakehouse.orders AT (VERSION => 2);
 |---|---|---|
 | `AT (TIMESTAMP => before_mistake)` | 600 | 157,078.41 |
 | `AT (VERSION => 2)` | 600 | 157,078.41 |
+| now, after the mistake | 71 | 0.00 |
 
 Both name the same moment. Analysts usually ask by time ("as of this morning, 9:00"), and so do the big platforms: Snowflake `AT(TIMESTAMP => …)`,[^sftt] BigQuery `FOR SYSTEM_TIME AS OF …`,[^bqtt] Iceberg in Spark `TIMESTAMP AS OF …`.[^icett] (`SET VARIABLE` keeps a value for the session; `getvariable` reads it.[^setvar])
 
@@ -288,6 +354,38 @@ The files hold 1,215 rows, but only 600 are in the table: the rest are hidden by
 
 (Notebook diagram *A version is a list of files*.)
 
+### 3.5 The whole shop in the lakehouse
+
+The other three tables, in one transaction:
+
+```sql
+BEGIN;
+CREATE TABLE lakehouse.order_items AS SELECT * FROM shop.order_items;
+CREATE TABLE lakehouse.products    AS SELECT * FROM shop.products;
+CREATE TABLE lakehouse.customers   AS SELECT * FROM shop.customers;
+COMMIT;
+```
+
+Now the lakehouse has the warehouse's four tables (600 orders, 965 lines, 37 products, 30 customers). The three new tables made **one** new version (5), so nobody could read new order lines next to missing products. Then the marts, with the same rules as the warehouse (2.2; to keep it short, no staging layer, and the views go into the default schema `main`):
+
+```sql
+CREATE OR REPLACE VIEW lakehouse.main.fct_sales AS
+SELECT o.orderID AS order_id, o.orderDate AS order_date, o.channel, c.city, p.category,
+       p.productName AS product_name, i.quantity, i.lineTotal AS line_total
+FROM lakehouse.main.orders o
+JOIN lakehouse.main.order_items i USING (orderID)
+JOIN lakehouse.main.products    p USING (productID)
+JOIN lakehouse.main.customers   c USING (customerID)
+WHERE o.status = 'completed';
+
+CREATE OR REPLACE VIEW lakehouse.main.revenue_by_category AS
+SELECT category, count(DISTINCT order_id) AS orders, sum(line_total) AS revenue
+FROM lakehouse.main.fct_sales
+GROUP BY category;
+```
+
+Laptops 53,412.00, Phones 25,991.90, Audio 19,038.90 …, in total **157,078.41**: every category agrees with the warehouse. The SQL is the same in both; what differs is where the data lives: inside one database file, or in open Parquet files plus a catalog.
+
 ---
 
 ## What this means for you as an analyst
@@ -302,7 +400,7 @@ The files hold 1,215 rows, but only 600 are in the table: the rest are hidden by
 
 | trap | what happens | what helps |
 |---|---|---|
-| a load re-run into a lake folder | numbers doubled, no error (686 / 184,954.24) | load in one transaction (lakehouse), or a uniqueness test |
+| a load re-run into a lake folder | numbers doubled, no error (686 / 184,954.24) | replace the month's folder instead of appending; load in one transaction (lakehouse); a uniqueness test |
 | a load that fails half-way in a lake | a month missing or doubled | a table format: the failed load is rolled back |
 | reading the files under a lakehouse table directly | you read deleted and replaced rows too (1,215 instead of 600) | read through the catalog (the table) |
 | partitioning by month only (`order_month=12`) | next year's December lands in the same folder | put the year in the folder: `order_month=2024-12` |
@@ -329,6 +427,8 @@ The files hold 1,215 rows, but only 600 are in the table: the rest are hidden by
 
 [^lake]: Wikipedia, Data lake: "A data lake is a system or repository of data stored in its natural, raw format, usually object blobs or files."; "Poorly managed data lakes have been facetiously called data swamps." https://en.wikipedia.org/wiki/Data_lake
 [^lakehouse]: M. Armbrust, A. Ghodsi, R. Xin, M. Zaharia, *Lakehouse: A New Generation of Open Platforms that Unify Data Warehousing and Advanced Analytics*, CIDR 2021: the Lakehouse is "characterized by (i) open direct-access data formats, such as Apache Parquet and ORC, (ii) first-class support for machine learning and data science workloads, and (iii) state-of-the-art performance"; data lakes are "low-cost storage systems with a file API that hold data in generic and usually open file formats" that "punted the problem of data quality and governance downstream". https://www.cidrdb.org/cidr2021/papers/cidr2021_paper17.pdf
+[^keys]: Primary keys not enforced: Snowflake documentation, Constraints: "Snowflake doesn't enforce PRIMARY KEY, UNIQUE, and FOREIGN KEY constraints on standard tables." https://docs.snowflake.com/en/sql-reference/constraints-overview; Google Cloud, BigQuery, Primary and foreign keys: "Key constraints aren't enforced in BigQuery." https://cloud.google.com/bigquery/docs/primary-foreign-keys; Databricks documentation, Constraints: "Primary key, foreign key, and unique constraints are informational only and aren't enforced." https://docs.databricks.com/aws/en/tables/constraints
+[^append]: DuckDB documentation, Partitioned Writes: "By default the partitioned write will not allow overwriting existing directories."; "To append to an existing Hive partitioned directory structure, use the APPEND option"; "On a local file system, the OVERWRITE and OVERWRITE_OR_IGNORE options remove the existing directories."; `APPEND` behaves like `FILENAME_PATTERN '{uuid}'`. https://duckdb.org/docs/current/data/partitioning/partitioned_writes
 [^hive]: DuckDB documentation (2.0), Hive Partitioning: "Within each folder, the partition key has a value that is determined by the name of the folder."; Filter Pushdown: "Filters on the partition keys are automatically pushed down into the files. This way the system skips reading files that are not necessary to answer a query." https://duckdb.org/docs/2.0/data/partitioning/hive_partitioning.html
 [^iceberg]: Apache Iceberg: "Iceberg is a high-performance format for huge analytic tables." https://iceberg.apache.org/
 [^ducklake]: DuckLake documentation: "DuckLake provides a lightweight one-stop solution if you need a lakehouse, i.e., a data lake with a catalog." https://ducklake.select/docs/stable/

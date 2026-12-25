@@ -12,7 +12,7 @@
 -- The shop's database: $LECTURE11_DSN if it's set (as for setup.sh),
 -- otherwise postgresql://postgres:postgres@localhost:5432/lecture11.
 -- The warehouse is one file: files/warehouse_demo.duckdb. The script can be
--- run again: it replaces the warehouse tables and undoes its test return at the end.
+-- run again: it replaces the warehouse tables and undoes its changes to the shop at the end.
 -- Outputs below: PostgreSQL 18, DuckDB 2.0.1 (loaded_at is your own time).
 -- Explanations: part-2-warehouse.md.
 -- ============================================================
@@ -187,23 +187,44 @@ SELECT * FROM warehouse.marts.revenue_by_category WHERE category = 'Laptops';
 --  category | orders | revenue
 --  Laptops  |     45 | 51542.00
 
--- A load by new ids misses every change (a return, a corrected price). Real pipelines
--- load what changed since the last load (the source needs an updated_at column), or
--- read the database's log of changes (change data capture, CDC). A small table can
--- simply be reloaded in full.
+-- The reload copied 600 orders to fix one. To copy only what changed, the shop must
+-- record when a row changed: a column updated_at. (A real shop has it from the start
+-- and sets it on every change; here it is added for the demo and removed at the end.)
+ALTER TABLE shop_colleague.orders ADD COLUMN updated_at TIMESTAMPTZ;
+
+-- The return was a mistake: order 1542 is completed again.
+UPDATE shop_colleague.orders SET status = 'completed', updated_at = now() WHERE orderID = 1542;
+CALL postgres_clear_cache();      -- the shop's table has a new column: look again
+
+-- MERGE (an upsert): take the orders changed since the last load; update the ones
+-- the warehouse has, insert the ones it doesn't.
+MERGE INTO warehouse.raw.orders AS w
+USING (SELECT * EXCLUDE (updated_at), now() AS loaded_at
+       FROM shop.orders
+       WHERE updated_at > (SELECT max(loaded_at) FROM warehouse.raw.orders)) AS s   -- changed since the last load
+ON w.orderID = s.orderID
+WHEN MATCHED     THEN UPDATE      -- we have this order: overwrite it
+WHEN NOT MATCHED THEN INSERT      -- a new order: add it
+RETURNING merge_action, orderID, status, orderTotal;
+--  merge_action | orderID |  status   | orderTotal
+--  UPDATE       |    1542 | completed |    1870.00      <- one row, not 600
+
+SELECT 'after the MERGE' AS moment,
+       (SELECT sum(orderTotal) FROM shop.orders WHERE status = 'completed')            AS shop_revenue,
+       (SELECT sum(orderTotal) FROM warehouse.raw.orders WHERE status = 'completed') AS warehouse_revenue,
+       (SELECT max(loaded_at) FROM warehouse.raw.orders)                             AS loaded_at;
+--      moment      | shop_revenue | warehouse_revenue
+--  after the MERGE |    157078.41 |         157078.41
+
+-- MERGE trusts the shop to set updated_at on every change, and never sees a deleted
+-- order. Change data capture (CDC) reads the database's log of changes, deletes too.
+-- A small table can simply be reloaded in full.
 
 
 -- ============================================================
--- Reset: undo the return in the shop and the warehouse,
--- so the shop is back at 157,078.41.
+-- Reset: remove the demo's column. Both sides are at 157,078.41 again.
 -- ============================================================
-UPDATE shop_colleague.orders SET status = 'completed' WHERE orderID = 1542;
-UPDATE warehouse.raw.orders SET status = 'completed' WHERE orderID = 1542;
-
-SELECT (SELECT sum(orderTotal) FROM shop.orders WHERE status = 'completed')            AS shop_revenue,
-       (SELECT sum(orderTotal) FROM warehouse.raw.orders WHERE status = 'completed') AS warehouse_revenue;
---  shop_revenue | warehouse_revenue
---     157078.41 |         157078.41
+ALTER TABLE shop_colleague.orders DROP COLUMN updated_at;
 
 DETACH shop_colleague;
 DETACH shop;

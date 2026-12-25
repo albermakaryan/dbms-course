@@ -2,7 +2,7 @@
 -- Lecture 11 — Part 3: Data lake, then lakehouse
 -- DuckDB. Run from the lecture_11/ folder:   duckdb
 --   then   .read steps/02-lake-lakehouse.sql
--- Start without files/lake/, files/lakehouse/ and files/lakehouse.ducklake (delete them
+-- Start without files/lake/, files/lake_fixed/, files/lakehouse/ and files/lakehouse.ducklake (delete them
 -- if they're there), so the version numbers below match.
 -- ============================================================
 
@@ -31,9 +31,12 @@ FROM read_parquet('files/lake/*/*.parquet', hive_partitioning = true);
 --     600 |         157078.41
 
 -- ---- 3.2 Trap: a load that ran twice ----
--- The December load timed out, so a colleague ran it again. Both files are now there.
-COPY (SELECT * FROM shop.orders WHERE strftime(orderDate, '%Y-%m') = '2024-12')
-TO 'files/lake/order_month=2024-12/data_retry.parquet' (FORMAT parquet);
+-- A scheduled job wrote December's file, but the connection dropped before it could
+-- report "done". The scheduler sees a failed job and runs it again, automatically.
+-- APPEND adds a file with a random name, so it can't clash with one already there.
+COPY (SELECT *, strftime(orderDate, '%Y-%m') AS order_month
+      FROM shop.orders WHERE strftime(orderDate, '%Y-%m') = '2024-12')
+TO 'files/lake' (FORMAT parquet, PARTITION_BY (order_month), APPEND);
 
 SELECT count(*) AS orders, sum(orderTotal) FILTER (WHERE status = 'completed') AS completed_revenue
 FROM read_parquet('files/lake/*/*.parquet', hive_partitioning = true);
@@ -49,10 +52,54 @@ GROUP BY filename, order_month ORDER BY order_month, file;
 --  order_month=2024-01/data_0.parquet      40      (… one file per month …)
 --  order_month=2024-11/data_0.parquet      73
 --  order_month=2024-12/data_0.parquet      86
---  order_month=2024-12/data_retry.parquet  86      <- the retry
--- To be fair to the lake: a careful job would overwrite December's folder instead of
--- adding a file. But while it rewrites, readers see December half-written or missing,
--- and if it fails half-way December stays broken. The lake lacks a COMMIT, not care.
+--  order_month=2024-12/ce88c4ae-366a-4b3b-ae09-e5e38d92abed.parquet  86
+--     ^ the second run: a random name (yours differs, and may sort before data_0)
+-- The mistake is APPEND in a job that can run twice. Without it DuckDB refuses:
+-- "Directory ... is not empty! Enable OVERWRITE option to overwrite files".
+
+-- How to avoid it. First find it: an order id should appear once.
+SELECT count(*) AS orders, count(DISTINCT orderID) AS different_orders,
+       count(*) - count(DISTINCT orderID) AS duplicates,
+       sum(orderTotal) FILTER (WHERE status = 'completed') AS completed_revenue
+FROM read_parquet('files/lake/*/*.parquet', hive_partitioning = true);
+--  orders | different_orders | duplicates | completed_revenue
+--     686 |              600 |         86 |         184954.24
+
+-- A copy of the broken lake, to repair (Part 5 still needs the broken one).
+COPY (SELECT * FROM read_parquet('files/lake/*/*.parquet', hive_partitioning = true))
+TO 'files/lake_fixed' (FORMAT parquet, PARTITION_BY (order_month));
+-- The safe job: REPLACE December's folder instead of adding to it. Run it twice.
+-- Careful: OVERWRITE with PARTITION_BY on the whole lake deletes every month first.
+COPY (SELECT * FROM shop.orders WHERE strftime(orderDate, '%Y-%m') = '2024-12')
+TO 'files/lake_fixed/order_month=2024-12' (FORMAT parquet, PER_THREAD_OUTPUT, OVERWRITE);
+COPY (SELECT * FROM shop.orders WHERE strftime(orderDate, '%Y-%m') = '2024-12')
+TO 'files/lake_fixed/order_month=2024-12' (FORMAT parquet, PER_THREAD_OUTPUT, OVERWRITE);
+SELECT count(*) AS orders, count(DISTINCT orderID) AS different_orders,
+       count(*) - count(DISTINCT orderID) AS duplicates,
+       sum(orderTotal) FILTER (WHERE status = 'completed') AS completed_revenue
+FROM read_parquet('files/lake_fixed/*/*.parquet', hive_partitioning = true);
+--  orders | different_orders | duplicates | completed_revenue
+--     600 |              600 |          0 |         157078.41      <- safe to run twice (idempotent)
+-- Still, while the folder is replaced, readers can see December missing or half-written.
+
+-- Can a transaction fix it? Not on plain files. One transaction writes December to
+-- two places, a DuckDB table and a Parquet file; then ROLLBACK.
+CREATE OR REPLACE TABLE december_table AS SELECT * FROM shop.orders LIMIT 0;   -- empty
+
+BEGIN;
+INSERT INTO december_table SELECT * FROM shop.orders WHERE month(orderDate) = 12;
+COPY (SELECT * FROM shop.orders WHERE month(orderDate) = 12) TO 'files/december.parquet' (FORMAT parquet);
+
+SELECT 'table' AS place, count(*) AS orders FROM december_table
+UNION ALL
+SELECT 'file', count(*) FROM read_parquet('files/december.parquet');
+--  table 86, file 86
+ROLLBACK;
+SELECT 'table' AS place, count(*) AS orders FROM december_table
+UNION ALL
+SELECT 'file', count(*) FROM read_parquet('files/december.parquet');
+--  table  0, file 86      <- the file is still there
+-- A transaction protects only what the database keeps track of: its own tables.
 
 -- The folder name is a column: a filter on it skips the other folders.
 EXPLAIN ANALYZE
@@ -157,6 +204,49 @@ ORDER BY f.data_file_id;
 --             1 |           86 |           74 |            12   <- file B, December reloaded: completed deleted
 --             5 |          529 |            0 |           529   <- file C, the restore
 --                                              total:   600
+
+-- ---- 3.5 The whole shop in the lakehouse ----
+-- The other three tables, in one transaction: all of them appear, or none.
+BEGIN;
+CREATE TABLE lakehouse.order_items AS SELECT * FROM shop.order_items;
+CREATE TABLE lakehouse.products    AS SELECT * FROM shop.products;
+CREATE TABLE lakehouse.customers   AS SELECT * FROM shop.customers;
+COMMIT;
+SELECT 'orders' AS table_name, count(*) AS rows FROM lakehouse.orders
+UNION ALL SELECT 'order_items', count(*) FROM lakehouse.order_items
+UNION ALL SELECT 'products', count(*) FROM lakehouse.products
+UNION ALL SELECT 'customers', count(*) FROM lakehouse.customers;
+--  orders 600, order_items 965, products 37, customers 30
+
+SELECT snapshot_id, changes
+FROM lakehouse.snapshots()
+WHERE snapshot_id >= 4
+ORDER BY snapshot_id;
+--  version 4 is the restore; the three tables together are ONE new version, 5
+
+-- The same marts as the warehouse (2.2), without a staging layer to keep it short.
+CREATE OR REPLACE VIEW lakehouse.main.fct_sales AS
+SELECT o.orderID AS order_id, o.orderDate AS order_date, o.channel, c.city, p.category,
+       p.productName AS product_name, i.quantity, i.lineTotal AS line_total
+FROM lakehouse.main.orders o
+JOIN lakehouse.main.order_items i USING (orderID)
+JOIN lakehouse.main.products    p USING (productID)
+JOIN lakehouse.main.customers   c USING (customerID)
+WHERE o.status = 'completed';
+
+CREATE OR REPLACE VIEW lakehouse.main.revenue_by_category AS
+SELECT category, count(DISTINCT order_id) AS orders, sum(line_total) AS revenue
+FROM lakehouse.main.fct_sales
+GROUP BY category;
+SELECT * FROM lakehouse.main.revenue_by_category ORDER BY revenue DESC LIMIT 5;
+--  category | orders | revenue
+--  Laptops  |     46 | 53412.00
+--  Phones   |     38 | 25991.90
+--  Audio    |     70 | 19038.90
+--  Tablets  |     25 | 11753.30
+--  Monitors |     32 | 11718.20      <- the same as steps/01-warehouse.sql
+SELECT sum(line_total) AS revenue FROM lakehouse.main.fct_sales;
+--  157078.41
 
 DETACH lakehouse;
 DETACH shop;

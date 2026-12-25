@@ -84,6 +84,6 @@ SELECT min(loaded_at) AS loaded_at, count(*) AS orders FROM raw.orders;
 -- A change made in the shop after this moment is NOT in the warehouse until the
 -- next load runs. Like a materialized view before REFRESH (Lecture 10, 2.6).
 -- The full demo (a return in the shop, an incremental load that misses it,
--- a full reload that fixes it): warehouse-demo.sql.
+-- a full reload that fixes it, a MERGE that copies one row): warehouse-demo.sql.
 
 DETACH shop;

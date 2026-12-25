@@ -187,11 +187,11 @@ def s_lake():
     o = []
     o.append(mono(72, 190, "Data lake: a folder of files", 24, fill=AMBER, weight=600))
     files = ["order_month=2024-11/data_0.parquet", "order_month=2024-12/data_0.parquet",
-             "order_month=2024-12/data_retry.parquet"]
+             "order_month=2024-12/ce88c4ae-….parquet"]
     for i, f in enumerate(files):
-        c = RED if "retry" in f else LINE
+        c = RED if "ce88" in f else LINE
         o.append(rect(72, 220 + i * 76, 688, 58, fill=SURF, stroke=c))
-        o.append(mono(96, 258 + i * 76, f, 20, fill=RED if "retry" in f else SOFT))
+        o.append(mono(96, 258 + i * 76, f, 20, fill=RED if "ce88" in f else SOFT))
     o.append(tl(72, 500, ["cheap, open, any engine reads it",
                           "no transactions: a load run twice counts twice",
                           "completed revenue **184,954.24** (truth: 157,078.41)"], 21))
@@ -575,7 +575,7 @@ def s_three_architectures():
             o.append(t(x, 556 + i * 32, ("−  " if i == 0 else "    ") + s_, 20, fill=RED if c != GREEN else SOFT))
     ex = [("Snowflake · BigQuery · Redshift", "here: a DuckDB file (Part 2)"),
           ("a bucket of Parquet (S3, GCS)", "here: files/lake/ (3.1–3.2)"),
-          ("Apache Iceberg · Delta Lake", "here: DuckLake (3.3–3.4)")]
+          ("Apache Iceberg · Delta Lake", "here: DuckLake (3.3–3.5)")]
     for (x, _, _, c), (a, b) in zip(cols, ex):
         o.append(line(x, 628, x + 440, 628, stroke=LINE, sw=1))
         o.append(t(x, 664, a, 19, fill=c))
@@ -662,7 +662,7 @@ def s_lake_intro():
     o.append(arrow(1496, 540, 1496, 350, "green", sw=2))
     o.append(t(840, 670, "readers ask the **catalog** which files are the table now", 20))
     o.append(t(840, 704, "`COMMIT` / `ROLLBACK`, versions (time travel)", 20, fill=GREEN))
-    o.append(t(72, 770, "Table formats: Apache Iceberg, Delta Lake; here DuckLake. Demo: 3.1–3.2 the lake, 3.3–3.4 the lakehouse.",
+    o.append(t(72, 770, "Table formats: Apache Iceberg, Delta Lake; here DuckLake. Demo: 3.1–3.2 the lake, 3.3–3.5 the lakehouse.",
                21, fill=FG))
     return "".join(o)
 
@@ -678,7 +678,7 @@ def s_lake_folders():
         dec = m == 12
         o.append(mono(110, y + 20, f"order_month=2024-{m:02d}/data_0.parquet", 17, fill=FG if dec else SOFT))
         o.append(mono(560, y + 20, f"{n} orders", 17, fill=FG if dec else FAINT))
-    o.append(mono(110, 212 + 12 * 40 + 20, "order_month=2024-12/data_retry.parquet", 17, fill=RED))
+    o.append(mono(110, 212 + 12 * 40 + 20, "order_month=2024-12/ce88c4ae-….parquet", 17, fill=RED))
     o.append(mono(560, 212 + 12 * 40 + 20, "86 orders (again)", 17, fill=RED))
     o.append(rect(96, 652, 700, 84, fill="none", stroke=AMBER, rx=8, sw=1.5, dash="6 6"))
     o.append(rect(840, 200, 688, 180, fill=SURF, stroke=LINE))
@@ -691,7 +691,7 @@ def s_lake_folders():
     o.append(mono(864, 478, "Scanning Files: 2/13", 24, fill=AMBER, weight=600))
     o.append(tl(840, 580, ["The folder name **is** the column: `order_month=2024-12`.",
                            "A filter on it skips the other 11 folders.",
-                           "But a folder can't tell a retry from new data:",
+                           "But a folder can't tell a second run from new data:",
                            "both December files are read."], 21))
     return "".join(o)
 
@@ -758,7 +758,7 @@ def s_dbt_project():
 
 
 SLIDES = {
-    "summary": ("-- part 6 · the one idea", "What protects the number", s_summary,
+    "summary": ("-- part 7 · the one idea", "What protects the number", s_summary,
                 ["Lectures 10 and 11."]),
     "access_patterns": ("-- part 1 · two kinds of work", "One row, or one column of every row", s_access_patterns,
                         ["Course illustration. Row vs column storage: Lecture 8. Wikipedia: Online transaction processing;"

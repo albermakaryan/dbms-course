@@ -6,7 +6,7 @@
 
 > **A number is only as good as the way it got there.**
 
-**The story:** Lecture 10 made the shop's numbers trustworthy inside the database. Now the data leaves it: why analysis runs on a copy (Part 1), a warehouse (Part 2), a lake and a lakehouse (Part 3), the cloud (Part 4), and the tools in between (Part 5).
+**The story:** Lecture 10 made the shop's numbers trustworthy inside the database. Now the data leaves it: why analysis runs on a copy (Part 1), a warehouse (Part 2), a lake and a lakehouse (Part 3), the cloud (Part 4), the tools in between (Part 5), and which of the three to use when (Part 6).
 
 ---
 
@@ -98,7 +98,7 @@ Views on the raw copy, in dbt's convention. **Staging** = one cleaned view per s
 
 ### 2.3 As of when? A copy is as fresh as its last load
 
-A customer returns order 1542 (a laptop, 1,870.00) after the load: the shop says **155,208.41**, the warehouse still **157,078.41**, with no error. The next load is incremental by new ids (`NOT IN`): it copies **0 rows**, because 1542 isn't new, it changed; the warehouse stays wrong. A full reload (one transaction) fixes it: 155,208.41 on both sides. Real pipelines load what *changed since* (an `updated_at` column) or use change data capture, "a set of software design patterns used to determine and track the data that has changed".[^cdc] The materialized view's question (Lecture 10, 2.6) again. A vendor survey (Dimensional Research for Fivetran, cited in the Lakehouse paper) found "86% of analysts use out-of-date data".[^lakehouse] Show `loaded_at` next to the number.
+A customer returns order 1542 (a laptop, 1,870.00) after the load: the shop says **155,208.41**, the warehouse still **157,078.41**, with no error. The next load is incremental by new ids (`NOT IN`): it copies **0 rows**, because 1542 isn't new, it changed; the warehouse stays wrong. A full reload (one transaction) fixes it: 155,208.41 on both sides, but copies 600 rows to fix one. Then the return is cancelled, and the shop now records `updated_at`: a **`MERGE`** (an upsert, "INSERT + UPDATE"[^merge]) takes only the orders changed since the last load and touches **1 row**; both sides are at 157,078.41. Its limits: the shop must set `updated_at` on every change, and deleted orders are never seen. For those, pipelines use change data capture, "a set of software design patterns used to determine and track the data that has changed".[^cdc] The materialized view's question (Lecture 10, 2.6) again. A vendor survey (Dimensional Research for Fivetran, cited in the Lakehouse paper) found "86% of analysts use out-of-date data".[^lakehouse] Show `loaded_at` next to the number.
 
 ---
 
@@ -114,7 +114,11 @@ A data lake is "a system or repository of data stored in its natural, raw format
 
 ### 3.2 Trap: a load that ran twice
 
-The December load is run again: **686 orders, 184,954.24**, no error. A folder can't tell a retry from new data. ("Poorly managed data lakes have been facetiously called data swamps."[^lake]) Fair to the lake: a careful job would overwrite December's folder; but readers during the rewrite see December half-written, and a failed rewrite leaves it broken.
+A scheduled job loses its connection after writing December's file; the scheduler sees a failure and runs it again, and the second run **appends** a file with a random name.[^append] **686 orders, 184,954.24**, no error. A folder can't tell a retry from new data. ("Poorly managed data lakes have been facetiously called data swamps."[^lake]) 
+
+**How to avoid it.** Find it: `count(*)` 686 vs `count(DISTINCT orderID)` 600 = **86 duplicates**. Then **replace, don't append**: the job overwrites December's folder only (`OVERWRITE` on `order_month=2024-12`), so running it twice gives 600 orders, 0 duplicates, 157,078.41: an **idempotent** load. Shown on a copy, `files/lake_fixed/`. Careful: `OVERWRITE` with `PARTITION_BY` on the whole lake deletes every other month first. What remains: readers during the replace can see December half-written, and a failed replace leaves it broken.
+
+**A transaction doesn't help on plain files.** One transaction writes December to a DuckDB table and to a Parquet file. Between `BEGIN` and `ROLLBACK` both hold 86 orders; after `ROLLBACK`, the table has 0 and **the file still 86**. A transaction protects only what the database keeps track of; `COPY … TO` hands the file to the file system. The missing piece is a list of which files count: the catalog.
 
 ### 3.3 The lakehouse: the same files, plus a catalog
 
@@ -123,6 +127,10 @@ The Lakehouse paper: "open direct-access data formats", data science support and
 ### 3.4 Time travel: every commit is a version
 
 Each commit is a version; `AT (TIMESTAMP => getvariable('before_mistake'))` or `AT (VERSION => 2)`[^timetravel] reads the table before a committed mistake (by time, as analysts ask, or by version number), and copying from it restores the table. Snowflake (`AT(TIMESTAMP => …)`[^sftt]) and BigQuery (`FOR SYSTEM_TIME AS OF`[^bqtt]) ask by time too. A version is a list of files: a file is part of the table from its `begin_snapshot`, and deletes go to delete files.[^ducklakefiles] (`DATA_INLINING_ROW_LIMIT 0` makes DuckLake always write Parquet; by default it keeps up to 10 rows in the catalog.[^inlining])
+
+### 3.5 The whole shop in the lakehouse
+
+The other three tables are loaded in one transaction (one new version, 5, for all three), then the warehouse's marts are built again on the lakehouse. Every category agrees with the warehouse; total **157,078.41**. Same SQL, different home for the data: one database file, or open Parquet files plus a catalog.
 
 ---
 
@@ -156,7 +164,42 @@ The lake fails two tests; the lakehouse passes. In dbt the first three are built
 
 ---
 
-## Part 6 — The one idea to leave the room with
+## Part 6 — Warehouse, lake or lakehouse: which one, and when?
+
+| | Data warehouse | Data lake | Lakehouse |
+|---|---|---|---|
+| **In one line** | a database built for analysis | a folder of files | a lake's files + a catalog |
+| **Why it's used** | numbers everyone agrees on, quick to query | keep everything, cheaply, before knowing what it's for | tables you can trust, on cheap open files |
+| **What goes in** | tables, cleaned and modelled | anything: Parquet, CSV, JSON, images, logs | mostly tables, stored as Parquet; other files can sit next to them |
+| **Who uses it most** | analysts, dashboards, finance | data engineers, data scientists | all of them, on the same data |
+| **How you read it** | SQL, in that system | any tool that reads files | SQL or Python, in any tool that knows the table format |
+| **Changing one row** | `UPDATE`, `MERGE` | rewrite the file | `UPDATE`, `MERGE` |
+| **A load fails half-way** | `ROLLBACK` | half the files may stay | `ROLLBACK` |
+| **A load runs twice** | replace in a transaction, or `MERGE`; a plain `INSERT` doubles it | an append doubles it, with no error (3.2) | as in a warehouse |
+| **Older versions** | depends on the product | no, unless you keep copies | yes, time travel (3.4) |
+| **Main weakness** | data must be loaded and modelled first; images and video don't fit well | nobody guards quality: it can become a "data swamp" | more parts to set up and look after |
+| **Examples** | Snowflake, BigQuery, Redshift | Amazon S3 or Google Cloud Storage with files | Iceberg or Delta Lake tables, e.g. on Databricks |
+| **In this lecture** | Part 2 | 3.1–3.2 | 3.3–3.5 |
+
+(The weaknesses follow the Lakehouse paper: unstructured data "which data warehouses could not store and query at all"; lakes "punted the problem of data quality and governance downstream".[^lakehouse] "Data swamp": [^lake].)
+
+**When to use which** (rules of thumb, not a standard):
+
+| If the situation is… | Start with |
+|---|---|
+| dashboards and monthly reports from the shop's tables | a **warehouse** |
+| a small company with one database and a few reports | **none yet**: views in PostgreSQL (Lecture 10) may be enough |
+| years of logs, images or raw exports, "we may need them later" | a **lake** |
+| big tables that SQL, Python and machine learning all read, and that get corrected | a **lakehouse** |
+| files already in a lake, and reports that keep going wrong | a **lakehouse**: add a table format to the tables that matter |
+
+**Don't count on a primary key to stop duplicates.** The shop's PostgreSQL refuses a second order 1542. Snowflake (standard tables), BigQuery and Databricks let you *declare* a primary key but **don't enforce** it. That is why Part 5 tests for duplicates.[^keys]
+
+The borders are blurring: Snowflake and BigQuery can also read Iceberg tables, and many companies use a lake *and* a warehouse. So ask less "which one is it?" and more "how is it loaded, and as of when?" (Who reads Iceberg: [^radar]; lake + warehouse "is now dominant in the industry", as of 2021: [^lakehouse].)
+
+---
+
+## Part 7 — The one idea to leave the room with
 
 (Notebook diagram *What protects the number*.)
 
@@ -207,7 +250,10 @@ The lake fails two tests; the lakehouse passes. In dbt the first three are built
 [^dbcatalog]: Wikipedia, Database catalog: "A database catalog of a database instance consists of metadata in which definitions of database objects" (such as tables and views) are stored. https://en.wikipedia.org/wiki/Database_catalog
 [^pgcatalog]: PostgreSQL documentation, 52.1 System Catalogs, Overview: "Table 52.1 lists the system catalogs."; `pg_class`: "tables, indexes, sequences, views (\"relations\")". https://www.postgresql.org/docs/current/catalogs-overview.html
 [^ducklakespec]: DuckLake specification, Introduction: "DuckLake uses SQL tables and queries to define the catalog information (metadata, statistics, etc.)."; "DuckLake uses Parquet files to represent its tables." https://ducklake.select/docs/stable/specification/introduction
+[^keys]: Primary keys not enforced: Snowflake documentation, Constraints: "Snowflake doesn't enforce PRIMARY KEY, UNIQUE, and FOREIGN KEY constraints on standard tables." https://docs.snowflake.com/en/sql-reference/constraints-overview; Google Cloud, BigQuery, Primary and foreign keys: "Key constraints aren't enforced in BigQuery." https://cloud.google.com/bigquery/docs/primary-foreign-keys; Databricks documentation, Constraints: "Primary key, foreign key, and unique constraints are informational only and aren't enforced." https://docs.databricks.com/aws/en/tables/constraints
+[^merge]: DuckDB documentation, MERGE INTO Statement: "a very useful alternative for upserting use cases (INSERT + UPDATE) when the destination table does not have a primary key constraint." https://duckdb.org/docs/current/sql/statements/merge_into
 [^cdc]: Wikipedia, Change data capture: "change data capture (CDC) is a set of software design patterns used to determine and track the data that has changed". https://en.wikipedia.org/wiki/Change_data_capture
+[^append]: DuckDB documentation, Partitioned Writes: "By default the partitioned write will not allow overwriting existing directories."; "To append to an existing Hive partitioned directory structure, use the APPEND option"; it behaves like `FILENAME_PATTERN '{uuid}'`. https://duckdb.org/docs/current/data/partitioning/partitioned_writes
 [^hive]: DuckDB documentation (2.0), Hive Partitioning: "Within each folder, the partition key has a value that is determined by the name of the folder."; Filter Pushdown: "Filters on the partition keys are automatically pushed down into the files. This way the system skips reading files that are not necessary to answer a query." https://duckdb.org/docs/2.0/data/partitioning/hive_partitioning.html
 [^radar]: Thoughtworks Technology Radar, Apache Iceberg (Adopt, April 2026): "we recommend it as a default choice for organizations building modern data platforms"; "including AWS (Athena, EMR, Redshift), Snowflake, Databricks and Google BigQuery". https://www.thoughtworks.com/en-cl/radar/languages-and-frameworks/apache-iceberg
 [^ducklake10]: DuckLake blog, 13 April 2026: "We are happy to release DuckLake 1.0, a production-ready lakehouse format specification built on SQL." https://ducklake.select/2026/04/13/ducklake-10/

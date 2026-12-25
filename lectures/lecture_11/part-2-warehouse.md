@@ -42,6 +42,7 @@ So the data is **copied** into a separate system built for reading: a **data war
 | **marts** | the joins and business rules ("completed only"), and what dashboards read |
 | **`loaded_at`** | the time a row was copied; the copy is "as of" this moment |
 | **full / incremental load** | copy everything again / copy only what is new since the last load |
+| **upsert / `MERGE`** | update the row if the table already has it, insert it if not; `MERGE` is the SQL statement that does it |
 | **change data capture (CDC)** | loading by tracking what changed in the source (inserts, updates, deletes), not only new rows |
 
 ## ETL or ELT?
@@ -56,7 +57,7 @@ For an analyst, ELT has a big advantage: the transformations are **SQL views you
 
 The numbers 2.1–2.3 are the notebook's subsections.
 
-Run it in the notebook (Part 2) or in the DuckDB command line from the `lecture_11/` folder: `duckdb`, then `.read steps/01-warehouse.sql`. The whole of Part 2 in one script, including the return in the shop and the two loads (2.3), is `warehouse-demo.sql`: `duckdb`, then `.read warehouse-demo.sql`. You can run it again; it undoes its test return at the end.
+Run it in the notebook (Part 2) or in the DuckDB command line from the `lecture_11/` folder: `duckdb`, then `.read steps/01-warehouse.sql`. The whole of Part 2 in one script, including the return in the shop and the three loads (2.3), is `warehouse-demo.sql`: `duckdb`, then `.read warehouse-demo.sql`. You can run it again; it undoes its changes to the shop at the end.
 
 ### 2.1 Load: copy the tables as they are
 
@@ -175,13 +176,15 @@ SELECT (SELECT sum(orderTotal) FROM shop.orders WHERE status = 'completed')     
 
 Both say **157,078.41**: the copy is complete. **A total you already know is the cheapest test there is**: after every move of data, compare a row count and a sum with the source (Lecture 8's "matching totals"; Part 5 turns it into a data test).
 
-#### Between two loads: a return the load doesn't see
+#### The problem: the shop changes, the copy doesn't
 
 The warehouse is a copy **as of `loaded_at`**. In the notebook a colleague records a return in the shop: order 1542, a laptop, 1,870.00 (`warehouse-demo.sql` does the same through a second, writable `ATTACH`):
 
 ```sql
 UPDATE orders SET status = 'returned' WHERE orderID = 1542;      -- in the shop (PostgreSQL)
 ```
+
+#### Update 1: new rows only (incremental load)
 
 The next load is **incremental**: it copies only the orders whose id the warehouse doesn't have yet. Fast, and common:
 
@@ -192,7 +195,9 @@ INSERT INTO warehouse.raw.order_items
 SELECT *, now() FROM shop.order_items WHERE orderID NOT IN (SELECT orderID FROM warehouse.raw.order_items);
 ```
 
-Then a **full reload** of the orders, in one transaction so no one ever reads an empty table:
+#### Update 2: full load (copy everything again)
+
+A **full reload** of the orders, in one transaction so no one ever reads an empty table:
 
 ```sql
 BEGIN;
@@ -201,16 +206,44 @@ INSERT INTO warehouse.raw.orders SELECT *, now() FROM shop.orders;
 COMMIT;
 ```
 
+#### Update 3: changed rows only (`MERGE`)
+
+The full load copied 600 orders to fix one. To copy only what changed, the shop must record **when** a row changed, in a column `updated_at`. (A real shop has it from the start and sets it on every change; the demo adds it and removes it afterwards.) Then the return turns out to be a mistake:
+
+```sql
+ALTER TABLE orders ADD COLUMN updated_at TIMESTAMPTZ;            -- in the shop (PostgreSQL)
+UPDATE orders SET status = 'completed', updated_at = now() WHERE orderID = 1542;
+```
+
+and the warehouse loads with **`MERGE`**, an upsert (INSERT + UPDATE):[^merge]
+
+```sql
+MERGE INTO warehouse.raw.orders AS w
+USING (SELECT * EXCLUDE (updated_at), now() AS loaded_at
+       FROM shop.orders
+       WHERE updated_at > (SELECT max(loaded_at) FROM warehouse.raw.orders)) AS s   -- changed since the last load
+ON w.orderID = s.orderID
+WHEN MATCHED     THEN UPDATE      -- we have this order: overwrite it
+WHEN NOT MATCHED THEN INSERT      -- a new order: add it
+RETURNING merge_action, orderID, status, orderTotal, loaded_at;
+```
+
+It returns one row: `UPDATE`, order 1542. (`now()` becomes the row's new `loaded_at`; `EXCLUDE` leaves `updated_at` out, because the raw table doesn't have it. `CALL postgres_clear_cache()` first, so that DuckDB notices the shop's new column.)
+
+#### The three updates compared
+
 | moment | shop revenue | warehouse revenue |
 |---|---|---|
 | after the load | 157,078.41 | 157,078.41 |
 | order 1542 returned in the shop | **155,208.41** | **157,078.41** |
 | after the incremental load | 155,208.41 | **157,078.41**: 0 rows copied, `loaded_at` unchanged |
-| after a full reload | 155,208.41 | 155,208.41 |
+| after a full reload | 155,208.41 | 155,208.41: 600 rows copied |
+| the return is cancelled | **157,078.41** | **155,208.41** |
+| after the `MERGE` | 157,078.41 | 157,078.41: **1 row** copied |
 
-After the full reload the mart follows: Laptops 46 → 45 orders, 53,412.00 → 51,542.00. (The demo then undoes the return in both places, so the rest of the lecture stays at 157,078.41.)
+After the full reload the mart follows: Laptops 46 → 45 orders, 53,412.00 → 51,542.00. After the `MERGE` it is back at 46 and 53,412.00, so the rest of the lecture stays at 157,078.41.
 
-Between loads the two disagree, **with no error anywhere**. Worse, the incremental load *ran* and still missed the return: it looks for **new ids**, and 1542 isn't new, it **changed**. That is why real pipelines load what *changed since* the last load (the source needs an `updated_at` column), or use **change data capture**, "a set of software design patterns used to determine and track the data that has changed";[^cdc] a small table can simply be reloaded in full. For the analyst the symptom is **revenue that is too high, with no error**, until the next full reload.
+Between loads the two disagree, **with no error anywhere**. Worse, the incremental load *ran* and still missed the return: it looks for **new ids**, and 1542 isn't new, it **changed**. That is why real pipelines load what *changed since* the last load, as the `MERGE` does, or use **change data capture**, "a set of software design patterns used to determine and track the data that has changed";[^cdc] a small table can simply be reloaded in full. `MERGE` has two limits: it trusts the shop to set `updated_at` on every change, and it never sees a **deleted** order, because a row that is gone has no `updated_at`. For the analyst the symptom is **revenue that is too high, with no error**, until a load that catches the change.
 
 This is the materialized view's question (Lecture 10, 2.6) again: a stored result is fast, but **as of when?** It is not a rare problem. A vendor survey (Dimensional Research for Fivetran, cited in the Lakehouse paper) found that "86% of analysts use out-of-date data".[^lakehouse] (Notebook diagram *A copy is as fresh as its last load*.)
 
@@ -231,7 +264,7 @@ This is the materialized view's question (Lecture 10, 2.6) again: a stored resul
 |---|---|---|
 | reading `raw.orders` or `stg_orders` for revenue | returned and cancelled orders are counted (all orders: 177,770.91 vs completed 157,078.41, see Lecture 10's 2.1) | read a mart (`marts.fct_sales`) |
 | a load that ran twice (append) | every order counted twice, no error | a key check (`count(*) = count(DISTINCT orderID)`, Part 5) or loading in one transaction |
-| an incremental load that misses changes | order 1542, returned after it was copied, still counts as completed: `NOT IN` only sees *new* ids (157,078.41 instead of 155,208.41) | a full reload now and then, loading by "changed since" (`updated_at`), or CDC |
+| an incremental load that misses changes | order 1542, returned after it was copied, still counts as completed: `NOT IN` only sees *new* ids (157,078.41 instead of 155,208.41) | a full reload now and then, a `MERGE` on `updated_at`, or CDC |
 | no `loaded_at` | nobody can tell how old the numbers are | add it to every raw row |
 
 ## Check yourself
@@ -262,4 +295,5 @@ This is the materialized view's question (Lecture 10, 2.6) again: a stored resul
 [^ltap]: Databricks press release, 16 June 2026: LTAP unifies OLTP and OLAP "on a single copy of data in the lake"; "LTAP is coming soon as a part of Lakebase." https://www.databricks.com/company/newsroom/press-releases/databricks-launches-ltap-first-lake-transactionalanalytical
 [^stg]: dbt docs, How we structure our dbt projects: Staging: "Renaming", "Type casting"; "joins are almost always a bad idea here"; "our staging models should have a 1-to-1 relationship to our source tables." https://docs.getdbt.com/best-practices/how-we-structure/2-staging
 [^marts]: dbt docs, How we structure our dbt projects: Marts: "all our marts are meant to represent a specific entity or concept at its unique grain". https://docs.getdbt.com/best-practices/how-we-structure/4-marts
+[^merge]: DuckDB documentation, MERGE INTO Statement: "a very useful alternative for upserting use cases (INSERT + UPDATE) when the destination table does not have a primary key constraint." https://duckdb.org/docs/current/sql/statements/merge_into
 [^cdc]: Wikipedia, Change data capture: "change data capture (CDC) is a set of software design patterns used to determine and track the data that has changed". https://en.wikipedia.org/wiki/Change_data_capture
