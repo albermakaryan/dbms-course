@@ -7,9 +7,18 @@ app = marimo.App(width="medium")
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    # Recap — Lectures 1 to 6
+    # Recap — the whole course, Lectures 1 to 11
 
-    Everything important from the first six lectures, in one notebook, on **one database**: the shop data of Lectures 4–6 (`customers`, `employees`, `products`, `orders` = the order header, `order_items` = the lines) plus Lecture 4's star schema (`fact_sales` and its four `dim_` tables).
+    The most important parts of all eleven lectures, in one notebook, on **one database**: the shop data of Lectures 4–6 (`customers`, `employees`, `products`, `orders` = the order header, `order_items` = the lines) plus Lecture 4's star schema (`fact_sales` and its four `dim_` tables).
+
+    | Lectures | The question | The answer, in a few words |
+    |---|---|---|
+    | 1–2 | Where should data live? | in related tables, with keys and rules |
+    | 3–6 | How do I ask for an answer, and is it right? | `SELECT`, joins, subqueries, windows, and a check for each |
+    | 7 | Why is it slow? | read the plan |
+    | 8–9 | What if the data isn't in PostgreSQL? | files with DuckDB, documents with MongoDB |
+    | 10 | How do I keep a number trustworthy? | transactions and views |
+    | 11 | How does a whole company do it? | a tested copy: warehouse, lake, lakehouse |
 
     Each lecture gets one section: the ideas in a few lines, then the queries that matter, run live. The traps are shown the way the lectures showed them: **wrong query → why it's wrong → fixed query**, with the real numbers on screen.
 
@@ -26,32 +35,107 @@ def _(mo):
     RECAP_DSN=postgresql://postgres:postgres@localhost:5432/lecture06 marimo edit recap-notebook.py
     ```
 
-    (`postgres:postgres` on `localhost:5432` is the default; set `RECAP_DSN` only if yours differs.) No cell changes the data: the statements that try to are *meant* to fail, and each shows PostgreSQL's error instead of stopping the notebook.
+    (`postgres:postgres` on `localhost:5432` is the default; set `RECAP_DSN` only if yours differs.) Lectures 8 and 11 also use DuckDB, which downloads two extensions the first time (needs internet). MongoDB is not needed.
+
+    **Run it top to bottom. It leaves your database as it was:** statements that break a rule are *meant* to fail and show PostgreSQL's error, Lecture 10's changes are rolled back, the big table of Lecture 7 is temporary, and files go to a temporary folder. To start over, restart the notebook.
     """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.outline(label="Table of contents")
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.accordion({
+        "The words of the course (click to open)": mo.md(r"""
+        **Tables and rules (Lectures 1–2)**
+
+        - **DBMS**: the software that stores the data and answers queries (PostgreSQL).
+        - **Primary key / foreign key**: the column that identifies a row / a column that must match a key in another table.
+        - **Constraint**: a rule the database enforces on every write (`CHECK`, `NOT NULL`, `UNIQUE`, …).
+        - **Normalization**: splitting tables so that each fact is stored once.
+
+        **Queries (Lectures 3–6)**
+
+        - **NULL**: no value. Comparing with it gives "unknown", never true.
+        - **Grain**: what one row is (one order? one order line? one customer?).
+        - **Fan-out**: a join that repeats rows, so a sum counts them several times.
+        - **Fact / dimension table**: events with numbers / the who, what, where and when around them.
+        - **CTE**: a named step of a query (`WITH name AS (…)`).
+        - **Window function**: computes over related rows without collapsing them (`OVER (…)`).
+
+        **Speed (Lecture 7)**
+
+        - **Plan**: how the database will run a query; `EXPLAIN` shows it.
+        - **Page**: the 8 kB block PostgreSQL reads and writes.
+        - **Index**: a sorted copy of a column with each row's address.
+        - **Statistics**: the summary of a table behind the planner's estimates; `ANALYZE` refreshes it.
+        - **Partitioning**: one table stored as several, for example one per year.
+
+        **Files and engines (Lecture 8)**
+
+        - **Parquet**: a column-based file format that stores the types and compresses each column.
+        - **DuckDB**: a database engine that runs inside your program, without a server.
+        - **Glob**: a file-name pattern: `*.csv` is every CSV file in the folder.
+        - **Parameter**: a value sent separately from the SQL text, so it can't change the query.
+
+        **Documents (Lecture 9)**
+
+        - **Document / collection / field**: MongoDB's row / table / column.
+        - **Aggregation pipeline**: a list of stages (`$match`, `$group`, …), MongoDB's `GROUP BY` query.
+
+        **Trust (Lecture 10)**
+
+        - **Transaction**: a group of statements saved all together or not at all.
+        - **View**: a saved query with a name; always current.
+        - **Materialized view**: a stored result; as current as its last refresh.
+
+        **The platform (Lecture 11)**
+
+        - **OLTP / OLAP**: many small reads and writes (the shop) / few large reads (analysis).
+        - **Data warehouse**: a separate database for analysis, filled with copies.
+        - **Data lake / lakehouse**: files in folders / the same files plus a catalog, so they get transactions and versions.
+        - **ELT**: load the data as it is, then transform it inside the warehouse.
+        - **raw → staging → marts**: as loaded → cleaned → joined, with the business rules.
+        - **Data test / reconciliation**: a query that returns the bad rows / the difference from the source.
+        """),
+    })
     return
 
 
 @app.cell
 def _():
     import os
+    import tempfile
+    from pathlib import Path
 
+    import duckdb
     import marimo as mo
     import psycopg
 
-    return mo, os, psycopg
+    from notebook_tools.transactions import psql_like
+
+    return Path, duckdb, mo, os, psql_like, psycopg, tempfile
 
 
 @app.cell
-def _(os, psycopg):
-    # One connection for the whole notebook. Load the data first with
-    # psql + lectures/lecture_6/steps/00-setup.sql; set RECAP_DSN if yours differs.
-    engine = psycopg.connect(
-        os.environ.get(
-            "RECAP_DSN", "postgresql://postgres:postgres@localhost:5432/lecture06"
-        ),
-        autocommit=True,
+def _(os, psql_like, psycopg):
+    # Load the data first with psql + lectures/lecture_6/steps/00-setup.sql;
+    # set RECAP_DSN if yours differs.
+    PG_DSN = os.environ.get(
+        "RECAP_DSN", "postgresql://postgres:postgres@localhost:5432/lecture06"
     )
-    return (engine,)
+
+    # engine:  every PostgreSQL cell, except the transactions of Lecture 10.
+    # analyst: a second connection, for Lecture 10's BEGIN ... ROLLBACK cells. marimo sends
+    #          COMMIT after every cell; psql_like ignores that, so only what we type counts.
+    engine = psycopg.connect(PG_DSN, autocommit=True)
+    analyst = psql_like(psycopg.connect(PG_DSN, autocommit=True))
+    return PG_DSN, analyst, engine
 
 
 @app.cell(hide_code=True)
@@ -2610,7 +2694,1221 @@ def _(mo):
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    ## The one idea across all six lectures
+    ## Lecture 7 — Performance: reading the plan
+
+    Lectures 3–6 were about **right** answers. Lecture 7 was about **fast** ones. Before PostgreSQL runs a query it makes a **plan**: which tables to read, in which order, and how. `EXPLAIN` shows the plan. `EXPLAIN ANALYZE` also **runs** the query and shows what really happened.
+
+    On 600 rows everything is instant, so we need a bigger table: our 600 orders, copied 1,000 times, in date order. It's a **temporary** table: only this connection sees it, and it disappears when the notebook closes.
+    """)
+    return
+
+
+@app.cell
+def _(engine, mo):
+    l7_create = mo.sql(
+        f"""
+        CREATE TEMP TABLE IF NOT EXISTS orders_big AS
+        SELECT o.orderID + 600 * n AS orderID,
+               o.customerID, o.orderDate, o.channel, o.status, o.orderTotal
+        FROM orders o
+        CROSS JOIN generate_series(0, 999) AS n
+        ORDER BY o.orderDate, 1
+        """,
+        engine=engine,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    **`ANALYZE`** refreshes the table's **statistics** (how many rows, which values are common). The planner's estimates come from them, so run it after every big load. (Not the same as `EXPLAIN ANALYZE`.)
+    """)
+    return
+
+
+@app.cell
+def _(engine, mo):
+    l7_analyze = mo.sql(
+        f"""
+        ANALYZE orders_big
+        """,
+        engine=engine,
+    )
+    return
+
+
+@app.cell
+def _(engine, mo):
+    l7_check = mo.sql(
+        f"""
+        SELECT count(*) AS orders,
+               sum(orderTotal) FILTER (WHERE status = 'completed') AS completed_revenue
+        FROM orders_big
+        """,
+        engine=engine,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    600,000 orders and 157,078,410.00: exactly 1,000 times the numbers we know.
+
+    ### Without an index, with an index
+
+    "Show me order 300042." How much of the table does PostgreSQL read to find one row?
+    """)
+    return
+
+
+@app.cell
+def _(engine, mo):
+    l7_seq_scan = mo.sql(
+        f"""
+        EXPLAIN (ANALYZE, BUFFERS)
+        SELECT * FROM orders_big WHERE orderID = 300042
+        """,
+        engine=engine,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    How to read it:
+
+    - **`Seq Scan`**: read the whole table, page by page (a **page** is the 8 kB block PostgreSQL reads and writes).
+    - **`Filter`** and **`Rows Removed by Filter: 599999`**: 600,000 rows checked to return one.
+    - **`Buffers`**: pages read, about **5,000**. The fairest measure of work, because it doesn't depend on your laptop. (`local` because the table is temporary; for an ordinary table it says `shared`.)
+    - `rows=` appears twice: first the planner's **estimate**, then the **actual** count. Where they differ by 10× or more, the plan went wrong.
+
+    An **index** is a sorted copy of one column, with each row's address, like the index at the back of a book:
+    """)
+    return
+
+
+@app.cell
+def _(engine, mo):
+    l7_index_id = mo.sql(
+        f"""
+        CREATE INDEX IF NOT EXISTS orders_big_orderid_idx ON orders_big (orderID)
+        """,
+        engine=engine,
+    )
+    return
+
+
+@app.cell
+def _(engine, mo):
+    l7_index_scan = mo.sql(
+        f"""
+        EXPLAIN (ANALYZE, BUFFERS)
+        SELECT * FROM orders_big WHERE orderID = 300042
+        """,
+        engine=engine,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    **4 pages instead of about 5,000.** `Index Scan` with an **`Index Cond`**: the index finds the row directly. A `Filter` checks rows one by one.
+
+    ### The trap: the index exists, but isn't used
+
+    "Total of all June orders." There is an index on the date:
+    """)
+    return
+
+
+@app.cell
+def _(engine, mo):
+    l7_index_date = mo.sql(
+        f"""
+        CREATE INDEX IF NOT EXISTS orders_big_orderdate_idx ON orders_big (orderDate)
+        """,
+        engine=engine,
+    )
+    return
+
+
+@app.cell
+def _(engine, mo):
+    l7_function_wrong = mo.sql(
+        f"""
+        EXPLAIN (ANALYZE, BUFFERS)
+        SELECT sum(orderTotal)
+        FROM orders_big
+        WHERE date_trunc('month', orderDate) = '2024-06-01'
+        """,
+        engine=engine,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    **SLOW: `Seq Scan`, all 5,000 pages, with the index right there.** The index is sorted by `orderDate`, not by `date_trunc('month', orderDate)`. The planner is blind too: it expected 3,000 rows and got 28,000. **FIX:** leave the column alone and write a range:
+    """)
+    return
+
+
+@app.cell
+def _(engine, mo):
+    l7_function_fix = mo.sql(
+        f"""
+        EXPLAIN (ANALYZE, BUFFERS)
+        SELECT sum(orderTotal)
+        FROM orders_big
+        WHERE orderDate >= '2024-06-01' AND orderDate < '2024-07-01'
+        """,
+        engine=engine,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    **About 260 pages.** After any rewrite, prove that the answer didn't change:
+    """)
+    return
+
+
+@app.cell
+def _(engine, mo):
+    l7_same_answer = mo.sql(
+        f"""
+        SELECT sum(orderTotal) FILTER (WHERE date_trunc('month', orderDate) = '2024-06-01')                 AS june_with_function,
+               sum(orderTotal) FILTER (WHERE orderDate >= '2024-06-01' AND orderDate < '2024-07-01') AS june_with_range
+        FROM orders_big
+        """,
+        engine=engine,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    The same total, 10,569,950.00. Two more ways to lose the index: the wrong type (`customerID = 4242.0`), and `LIKE '%text'`, which gives a sorted list no place to start.
+
+    ### A `Seq Scan` isn't always bad
+
+    "Total of everything since February" needs 93% of the table. The index on `orderDate` is there, and PostgreSQL ignores it, **correctly**: jumping back and forth for almost every row would cost more than reading straight through.
+    """)
+    return
+
+
+@app.cell
+def _(engine, mo):
+    l7_seq_right = mo.sql(
+        f"""
+        EXPLAIN (ANALYZE, BUFFERS)
+        SELECT sum(orderTotal)
+        FROM orders_big
+        WHERE orderDate >= '2024-02-01'
+        """,
+        engine=engine,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### What to remember
+
+    | | Use it when | The price |
+    |---|---|---|
+    | **Index** | a frequent query needs a **small share** of a big table | disk space, and every write is slower (Lecture 7 measured 2.6× for one index, 8.5× for five) |
+    | **Index on two columns** `(customerID, orderDate)` | you filter on the first, or on both | almost no help if you filter only on the second |
+    | **Partitioning** (one table stored as several, e.g. per year) | a very large, time-based table whose old periods you drop | little speed on its own; a filter on an expression reads every partition |
+
+    - **`EXPLAIN ANALYZE` really runs the statement**, also a `DELETE`. For anything that changes data: `BEGIN; EXPLAIN ANALYZE …; ROLLBACK;` (Lecture 10).
+    - **`DELETE` doesn't shrink the file.** The old rows stay as dead rows until `VACUUM` frees their space for reuse.
+    - **PostgreSQL stores whole rows**, so `sum(orderTotal)` without a useful index reads every column of every row. That is what Lecture 8 changes.
+    - Partitioning a table has nothing to do with `OVER (PARTITION BY …)` from Lecture 6.
+
+    > **A performance bug returns the right answer, slowly. The plan is the only place it shows.**
+
+    *Source: Lecture 7 notes, Parts 1–11 (`lecture_7/lecture-07-notes.md`). Lecture 7 used 5,000,000 generated orders; the pages here come from this section's 600,000.*
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ## Lecture 8 — Files and engines: Parquet, DuckDB, Python
+
+    ### Rows or columns
+
+    | | Row-based (CSV, PostgreSQL) | Column-based (Parquet) |
+    |---|---|---|
+    | Stored | one whole row after another | one whole column after another |
+    | Good for | "show me this order" | "sum one column over millions of rows" |
+
+    ### Server or library
+
+    | | PostgreSQL | DuckDB |
+    |---|---|---|
+    | What it is | a **server**: always running, you connect to it | an engine **inside your program**, no server |
+    | Where the data is | the server's data directory | one file, or files you already have (CSV, Parquet) |
+    | Best at | many users reading and writing all day | one analyst, big scans, files in and files out |
+
+    DuckDB runs inside this notebook. The files go to a temporary folder, deleted when the notebook closes. (The `postgres` and `ducklake` extensions download once, so the first run needs internet.)
+    """)
+    return
+
+
+@app.cell
+def _(Path, duckdb, tempfile):
+    files_folder = tempfile.TemporaryDirectory(prefix="recap_", ignore_cleanup_errors=True)
+    FILES = Path(files_folder.name).as_posix()     # what Lectures 8 and 11 write
+
+    duck_db = duckdb.connect()                     # DuckDB, in memory, inside this notebook
+    duck_db.execute("INSTALL postgres; LOAD postgres; INSTALL ducklake; LOAD ducklake;")
+    return FILES, duck_db
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    `ATTACH` makes the PostgreSQL database readable from DuckDB, as `shop.orders`. `READ_ONLY`: DuckDB can't change anything there.
+    """)
+    return
+
+
+@app.cell
+def _(PG_DSN, duck_db, mo):
+    l8_attach = mo.sql(
+        f"""
+        ATTACH '{PG_DSN}' AS shop (TYPE postgres, READ_ONLY)
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### The same orders as CSV and as Parquet
+
+    `COPY … TO` writes a query's result to a file. The same 600,000 orders, with all their columns:
+    """)
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    l8_write = mo.sql(
+        f"""
+        COPY (SELECT o.* REPLACE (o.orderID + 600 * n AS orderid)
+              FROM shop.orders o CROSS JOIN range(1000) AS r(n)
+              ORDER BY o.orderDate, 1)
+        TO '{FILES}/orders_big.parquet' (FORMAT parquet);
+
+        COPY (FROM '{FILES}/orders_big.parquet')
+        TO '{FILES}/orders_big.csv' (FORMAT csv);
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    l8_size = mo.sql(
+        f"""
+        SELECT parse_filename(filename) AS file, round(size / 1e6, 1) AS mb
+        FROM read_blob('{FILES}/orders_big.*')
+        ORDER BY mb DESC
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    Parquet is much smaller: equal values sit next to each other and compress well. (Our copied rows compress unusually well. With Lecture 8's real-looking 5,000,000 orders it was 356.5 MB against 102.1 MB.)
+
+    ### A CSV doesn't know its own types
+
+    After **every** move of data, compare the row count **and** a total with the source:
+    """)
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    l8_reconcile = mo.sql(
+        f"""
+        SELECT 'PostgreSQL x 1000' AS source, count(*) * 1000 AS orders,
+               (sum(orderTotal) * 1000)::VARCHAR AS total, typeof(any_value(orderTotal)) AS ordertotal_is
+        FROM shop.orders
+        UNION ALL
+        SELECT 'Parquet', count(*), sum(ordertotal)::VARCHAR, typeof(any_value(ordertotal))
+        FROM '{FILES}/orders_big.parquet'
+        UNION ALL
+        SELECT 'CSV, types guessed', count(*), sum(ordertotal)::VARCHAR, typeof(any_value(ordertotal))
+        FROM '{FILES}/orders_big.csv'
+        UNION ALL
+        SELECT 'CSV, type given', count(*), sum(ordertotal)::VARCHAR, typeof(any_value(ordertotal))
+        FROM read_csv('{FILES}/orders_big.csv', types = {{'ordertotal': 'DECIMAL(10,2)'}})
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    Parquet **stores** the types. A CSV is only text, so every reader **guesses**: money became `DOUBLE`, an approximate number, and its total can have wrong digits at the end, different on every run. **FIX:** say the type. Money is `DECIMAL`.
+
+    pandas guesses too: an `employeeID` with NULLs becomes a float (`2.0`), and the postal code `0049` becomes `49`.
+
+    ### The trap: a column that changed its name
+
+    In July the shop's export renamed `ordertotal` to `order_total`. Two files:
+    """)
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    l8_halves = mo.sql(
+        f"""
+        COPY (SELECT orderID, orderDate, orderTotal FROM shop.orders WHERE orderDate < '2024-07-01')
+        TO '{FILES}/export_1_jan_jun.csv';
+
+        COPY (SELECT orderID, orderDate, orderTotal AS order_total FROM shop.orders WHERE orderDate >= '2024-07-01')
+        TO '{FILES}/export_2_jul_dec.csv';
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    A **glob** (`export_*.csv`) reads many files as one table. `union_by_name` matches columns by name and fills a missing one with NULL:
+    """)
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    l8_union_wrong = mo.sql(
+        f"""
+        SELECT count(*) AS orders, sum(ordertotal)::DECIMAL(12,2) AS total
+        FROM read_csv('{FILES}/export_*.csv', union_by_name = true)
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    l8_union_fix = mo.sql(
+        f"""
+        SELECT count(*) AS orders, sum(coalesce(ordertotal, order_total))::DECIMAL(12,2) AS total
+        FROM read_csv('{FILES}/export_*.csv', union_by_name = true)
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    **WRONG: 73,197.63.** All 600 orders are there, so the count looks right, but the second half of the year has no amount. **FIX:** take whichever column is there: **177,770.91**, the total of all orders. A row count alone would not have caught this.
+
+    ### The same SQL, two answers
+
+    "Items per order", in both engines. `postgres_query` sends the text to PostgreSQL as it is:
+    """)
+    return
+
+
+@app.cell
+def _(duck_db, mo):
+    l8_engines = mo.sql(
+        f"""
+        SELECT 'DuckDB' AS engine,
+               (sum(quantity) / count(DISTINCT orderID))::VARCHAR AS items_per_order
+        FROM shop.order_items
+        UNION ALL
+        SELECT 'PostgreSQL', items_per_order::VARCHAR
+        FROM postgres_query('shop',
+            'SELECT sum(quantity) / count(DISTINCT orderID) AS items_per_order FROM order_items')
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    Whole number ÷ whole number: PostgreSQL drops the remainder (Lecture 3), DuckDB doesn't. Sorting differs too: with `ORDER BY rating DESC`, PostgreSQL puts the NULLs **first**, DuckDB last. Write `1.0 *` and `NULLS LAST`, and the query means the same everywhere.
+
+    ### Python: never paste a value into SQL
+
+    Someone types `x' OR '1'='1` into a search box:
+    """)
+    return
+
+
+@app.cell
+def _(engine):
+    _last_name = "x' OR '1'='1"
+
+    _pasted = engine.execute(f"SELECT count(*) FROM customers WHERE lastName = '{_last_name}'").fetchone()[0]
+    _parameter = engine.execute("SELECT count(*) FROM customers WHERE lastName = %s", (_last_name,)).fetchone()[0]
+
+    print("pasted with an f-string:", _pasted, "customers")
+    print("sent as a parameter:    ", _parameter, "customers")
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    The f-string let the text become part of the query: all **30** customers. That's **SQL injection**. With a **parameter** (`%s` in psycopg, `$name` in DuckDB) the value is sent separately and can't change the query.
+
+    **Three more rules for Python:**
+
+    - **Aggregate in the database, fetch the result.** Adding up a million numbers takes milliseconds; moving them to Python takes seconds.
+    - **A pipeline has three steps:** extract → transform → check. The check compares counts and totals with the source.
+    - **Passwords live in `.env`**, never in the code and never in git.
+
+    *Source: Lecture 8 notes, Parts 1–9 (`lecture_8/lecture-08-notes.md`).*
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ## Lecture 9 — MongoDB, for analysts
+
+    MongoDB is a **document** database: one order is **one document**, with its customer and its lines inside.
+
+    | Relational (PostgreSQL) | MongoDB |
+    |---|---|
+    | table | **collection** |
+    | row | **document** |
+    | column | **field** |
+    | primary key | `_id` |
+    | foreign key + `JOIN` | embedded document, or `$lookup` |
+    | `CREATE TABLE` with types | nothing (a validator, if you add one) |
+
+    ### One order: four tables, or one document
+
+    In SQL, order 1516 comes from four tables and three joins:
+    """)
+    return
+
+
+@app.cell
+def _(engine, mo):
+    l9_order = mo.sql(
+        f"""
+        SELECT o.orderID, c.firstName || ' ' || c.lastName AS customer, c.city,
+               p.productName, i.quantity, i.lineTotal, o.orderTotal
+        FROM orders o
+        JOIN customers   c ON c.customerID = o.customerID
+        JOIN order_items i ON i.orderID    = o.orderID
+        JOIN products    p ON p.productID  = i.productID
+        WHERE o.orderID = 1516
+        ORDER BY p.productID
+        """,
+        engine=engine,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    In MongoDB it's one document, no join (some fields left out):
+
+    ```python
+    {"orderID": 1516,
+     "channel": "in_store",
+     "status": "completed",
+     "customer": {"customerID": 3, "name": "Mariam Hakobyan", "city": "Yerevan"},
+     "items": [{"productID": 1,  "product": "ThinkPad X1 Carbon", "quantity": 1, "lineTotal": 1250.0},
+               {"productID": 18, "product": "K380",               "quantity": 1, "lineTotal": 39.99}],
+     "orderTotal": 1289.99}
+    ```
+
+    A dot reaches inside: `{"customer.city": "Yerevan"}`.
+
+    ### A `SELECT` becomes a pipeline
+
+    `find({...})` is `WHERE`. Everything with a `GROUP BY` is an **aggregation pipeline**: a list of stages, each working on the previous one's output. "Products that sold at least 60 units, completed orders":
+
+    ```python
+    mongo_orders.aggregate([
+        {"$match":  {"status": "completed"}},                 # WHERE
+        {"$unwind": "$items"},                                # one document per order line
+        {"$group":  {"_id": "$items.product",                 # GROUP BY
+                     "units": {"$sum": "$items.quantity"}}},  # sum(quantity)
+        {"$match":  {"units": {"$gte": 60}}},                 # HAVING
+        {"$sort":   {"units": -1, "_id": 1}},                 # ORDER BY
+    ])
+    ```
+
+    The same question in SQL. Both give these six products:
+    """)
+    return
+
+
+@app.cell
+def _(engine, mo):
+    l9_pipeline_sql = mo.sql(
+        f"""
+        SELECT p.productName AS product, sum(i.quantity) AS units
+        FROM orders o
+        JOIN order_items i ON i.orderID   = o.orderID
+        JOIN products    p ON p.productID = i.productID
+        WHERE o.status = 'completed'
+        GROUP BY p.productName
+        HAVING sum(i.quantity) >= 60
+        ORDER BY units DESC, product
+        """,
+        engine=engine,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    - `$match` **before** `$group` is `WHERE`; **after** it, `HAVING`.
+    - `$unwind` turns the list of lines into one document per line. Without it, you group by whole lists of products.
+    - `$lookup` is the join, for data that isn't embedded (a product's category).
+
+    ### The traps: no types, so no errors
+
+    PostgreSQL refuses a wrong column or a wrong type. MongoDB answers anyway. Lecture 9's data, where the website saved its totals as text (`"599.00"`):
+
+    | Question | MongoDB said | Right | Why |
+    |---|---|---|---|
+    | Laptops, with the typo `categroy` | 0 | 4 | a field that doesn't exist is no error |
+    | Orders over 1,000 | 25 | 39 | `$gt: 1000` never matches text |
+    | Completed online revenue | 0 | 56,855.93 | `$sum` skips text |
+    | Orders where the employee field is missing | 164 | 181 | 17 more have the field, with the value `null` |
+
+    **The fix:** look at the types (`$type`), convert them once in a cleaning view (`$toDouble`, `$toDate`), and compare the totals with numbers you know.
+
+    **An embedded copy is a snapshot.** The city inside an order is the city *at the time of the order*. If the customer moves, only the `customers` collection changes.
+
+    > **Relational is the default.** Use MongoDB for data that is naturally one document and changes shape often. When you analyse it, add back the checks SQL gave you for free.
+
+    *Source: Lecture 9 notes, Parts 1–9 (`lecture_9/lecture-09-notes.md`). The MongoDB code and numbers are from Lecture 9's data; only the SQL runs in this notebook.*
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ## Lecture 10 — Transactions and views
+
+    ### A transaction: all or nothing
+
+    | Command | What it does |
+    |---|---|
+    | `BEGIN` | starts a transaction: changes are pending, only you see them |
+    | `COMMIT` | keeps all of them |
+    | `ROLLBACK` | undoes all of them |
+
+    One sale is three writes: the order, its line, one less in stock. In one transaction, either all three are saved or none. Without `BEGIN`, psql saves every statement at once (**autocommit**).
+
+    **The habit: `BEGIN` → change → check → decide.** "Raise Audio prices by 10%", but somebody forgets the `WHERE`. These cells use a connection of their own, `analyst`; run the next four in order:
+    """)
+    return
+
+
+@app.cell
+def _(analyst, mo):
+    l10_begin = mo.sql(
+        f"""
+        BEGIN
+        """,
+        engine=analyst,
+    )
+    return
+
+
+@app.cell
+def _(analyst, mo):
+    l10_update_wrong = mo.sql(
+        f"""
+        UPDATE products SET price = price * 1.10
+        RETURNING productID, productName, category, price
+        """,
+        engine=analyst,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    **37 rows, and the shop has 4 Audio products.** The row count gives it away. Nothing is saved yet, so take it back:
+    """)
+    return
+
+
+@app.cell
+def _(analyst, mo):
+    l10_rollback = mo.sql(
+        f"""
+        ROLLBACK
+        """,
+        engine=analyst,
+    )
+    return
+
+
+@app.cell
+def _(analyst, mo):
+    l10_after_rollback = mo.sql(
+        f"""
+        SELECT productName, price FROM products WHERE productID = 1
+        """,
+        engine=analyst,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    The ThinkPad costs 1,250.00 again, as if nothing had happened.
+
+    **The four promises (ACID):**
+
+    | | Promise |
+    |---|---|
+    | **A**tomicity | all or nothing |
+    | **C**onsistency | the declared rules (constraints) always hold |
+    | **I**solation | transactions running at the same time don't see each other's half-done work |
+    | **D**urability | committed means kept, even after a crash |
+
+    Two surprises from the lecture:
+
+    - **A report made of several queries** can disagree with itself, because each query sees the data as of its own start. Run it as one transaction with `BEGIN ISOLATION LEVEL REPEATABLE READ`.
+    - **In Python, psycopg opens a transaction for you.** Close the connection without `commit()` and the change is gone, with no error. `with psycopg.connect(…) as conn:` commits at the end.
+
+    ### A view: one definition of a number
+
+    Three analysts, three "revenue 2024", all seen above: **177,770.91** (every order), **157,078.41** (completed), **100,222.48** (completed, and an inner join lost the online orders). Write the definition **once**. A **view** is a saved query with a name; it stores the query, not the rows. (`TEMP`: this one disappears with the notebook.)
+    """)
+    return
+
+
+@app.cell
+def _(engine, mo):
+    l10_view = mo.sql(
+        f"""
+        CREATE OR REPLACE TEMP VIEW sales AS
+        SELECT o.orderID,
+               o.orderDate,
+               date_trunc('month', o.orderDate)::date AS month,
+               o.channel,
+               c.city,
+               o.orderTotal
+        FROM orders o
+        JOIN customers c ON c.customerID = o.customerID
+        WHERE o.status = 'completed'
+        """,
+        engine=engine,
+    )
+    return
+
+
+@app.cell
+def _(engine, mo):
+    l10_view_use = mo.sql(
+        f"""
+        SELECT month, count(*) AS orders, sum(orderTotal) AS revenue
+        FROM sales
+        GROUP BY month
+        ORDER BY month DESC
+        LIMIT 3
+        """,
+        engine=engine,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    Everyone who writes `FROM sales` gets the same definition, with no `WHERE status` to forget. Views can be built on views: **raw → clean → report**.
+
+    - PostgreSQL refuses to drop what a view depends on. `CASCADE` drops the dependents too, so read the error's `DETAIL` first.
+    - `SELECT *` in a view is frozen when you create it: new columns don't appear. Name the columns.
+    - `GRANT SELECT` on the views, not the tables: analysts see the agreed numbers and nothing else.
+
+    ### A materialized view: fast, but as of when?
+
+    A **materialized view** stores the **result**. Here we save the revenue, then a new sale arrives. All inside one transaction, so `ROLLBACK` cleans up; run the five cells in order:
+    """)
+    return
+
+
+@app.cell
+def _(analyst, mo):
+    l10_mv_begin = mo.sql(
+        f"""
+        BEGIN
+        """,
+        engine=analyst,
+    )
+    return
+
+
+@app.cell
+def _(analyst, mo):
+    l10_mv_create = mo.sql(
+        f"""
+        CREATE MATERIALIZED VIEW revenue_saved AS
+        SELECT sum(orderTotal) AS revenue FROM orders WHERE status = 'completed'
+        """,
+        engine=analyst,
+    )
+    return
+
+
+@app.cell
+def _(analyst, mo):
+    l10_mv_sale = mo.sql(
+        f"""
+        INSERT INTO orders VALUES (1601, 3, NULL, '2024-12-31', '20:00', 'online', 'card', 'completed', NULL, NULL, 1100.00)
+        RETURNING orderID, orderTotal
+        """,
+        engine=analyst,
+    )
+    return
+
+
+@app.cell
+def _(analyst, mo):
+    l10_mv_compare = mo.sql(
+        f"""
+        SELECT (SELECT sum(orderTotal) FROM orders WHERE status = 'completed') AS revenue_now,
+               (SELECT revenue FROM revenue_saved)                             AS revenue_saved
+        """,
+        engine=analyst,
+    )
+    return
+
+
+@app.cell
+def _(analyst, mo):
+    l10_mv_rollback = mo.sql(
+        f"""
+        ROLLBACK
+        """,
+        engine=analyst,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    **158,178.41** now, **157,078.41** saved: out of date until `REFRESH MATERIALIZED VIEW`, with no warning. Ask of every stored result: **as of when?**
+
+    *Source: Lecture 10 notes, Parts 1–3 (`lecture_10/lecture-10-notes.md`).*
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ## Lecture 11 — From one database to a data platform
+
+    ### Why analysis runs on a copy
+
+    | | OLTP: the shop's database | OLAP: analysis |
+    |---|---|---|
+    | Work | many small reads and writes | few, very large reads |
+    | Example | save this order | revenue by month and category |
+    | Stored | rows, normalized (Lecture 2) | columns (Lecture 8), often a star schema (Lecture 4) |
+
+    Companies copy the data out of the shop's database so that reports don't slow the checkout, to join many sources, to keep history, and to keep analysts out of production.
+
+    **Where the copy lives:**
+
+    | | Data warehouse | Data lake | Lakehouse |
+    |---|---|---|---|
+    | Holds | tables in one database | files in folders | a lake's files + a **catalog** |
+    | Transactions | yes | **no** | yes |
+    | A load that ran twice | caught by keys or a transaction | **counted twice** | a reload in one transaction replaces |
+    | Examples | Snowflake, BigQuery, Redshift | a cloud bucket of Parquet | Iceberg, Delta Lake; here DuckLake |
+
+    ### A small warehouse: raw → staging → marts
+
+    **ELT**: extract and load the tables **as they are**, then transform them inside the warehouse with SQL. (ETL transforms before loading.) DuckDB plays the warehouse, in one file:
+    """)
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    l11_warehouse = mo.sql(
+        f"""
+        ATTACH '{FILES}/warehouse.duckdb' AS warehouse
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    **raw**: the tables as loaded, plus `loaded_at`, the answer to "as of when?":
+    """)
+    return
+
+
+@app.cell
+def _(duck_db, mo):
+    l11_raw = mo.sql(
+        f"""
+        CREATE SCHEMA warehouse.raw;
+        CREATE TABLE warehouse.raw.orders      AS SELECT *, now() AS loaded_at FROM shop.orders;
+        CREATE TABLE warehouse.raw.order_items AS SELECT *, now() AS loaded_at FROM shop.order_items;
+        CREATE TABLE warehouse.raw.products    AS SELECT *, now() AS loaded_at FROM shop.products;
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    **staging**: one cleaned view per table (names and types, no joins, no rules):
+    """)
+    return
+
+
+@app.cell
+def _(duck_db, mo):
+    l11_staging = mo.sql(
+        f"""
+        CREATE SCHEMA warehouse.staging;
+        CREATE VIEW warehouse.staging.stg_orders AS
+        SELECT orderID AS order_id, orderDate AS order_date, status
+        FROM warehouse.raw.orders;
+        CREATE VIEW warehouse.staging.stg_order_items AS
+        SELECT orderID AS order_id, productID AS product_id, quantity, lineTotal AS line_total
+        FROM warehouse.raw.order_items;
+        CREATE VIEW warehouse.staging.stg_products AS
+        SELECT productID AS product_id, productName AS product_name, category
+        FROM warehouse.raw.products;
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    **marts**: the joins and the business rules, ready for a dashboard. `fct_sales` is a fact table; its grain is one sold line:
+    """)
+    return
+
+
+@app.cell
+def _(duck_db, mo):
+    l11_marts = mo.sql(
+        f"""
+        CREATE SCHEMA warehouse.marts;
+        CREATE VIEW warehouse.marts.fct_sales AS
+        SELECT o.order_id, o.order_date, p.category, p.product_name, i.quantity, i.line_total
+        FROM warehouse.staging.stg_orders o
+        JOIN warehouse.staging.stg_order_items i USING (order_id)
+        JOIN warehouse.staging.stg_products    p USING (product_id)
+        WHERE o.status = 'completed';
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell
+def _(duck_db, mo):
+    l11_report = mo.sql(
+        f"""
+        SELECT category, count(DISTINCT order_id) AS orders, sum(line_total) AS revenue
+        FROM warehouse.marts.fct_sales
+        GROUP BY category
+        ORDER BY revenue DESC
+        LIMIT 5
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    Laptops first, 53,412.00.
+
+    **The trap: an incremental load misses changes.** A load that copies only *new* order ids is fast. But when an old order is later **returned**, its id isn't new, so the warehouse keeps counting it as a sale. Load what *changed* (an `updated_at` column, or the database's log of changes), or reload the whole table. And show `loaded_at` next to the number.
+
+    ### The lake: a load that ran twice
+
+    One folder of Parquet per month. Then the December load times out, and a colleague runs it again:
+    """)
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    l11_lake = mo.sql(
+        f"""
+        COPY (SELECT *, strftime(orderDate, '%Y-%m') AS order_month FROM shop.orders)
+        TO '{FILES}/lake' (FORMAT parquet, PARTITION_BY (order_month));
+
+        COPY (SELECT * FROM shop.orders WHERE strftime(orderDate, '%Y-%m') = '2024-12')
+        TO '{FILES}/lake/order_month=2024-12/data_retry.parquet' (FORMAT parquet);
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    l11_lake_wrong = mo.sql(
+        f"""
+        SELECT count(*) AS orders,
+               sum(orderTotal) FILTER (WHERE status = 'completed') AS completed_revenue
+        FROM read_parquet('{FILES}/lake/*/*.parquet', hive_partitioning = true)
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    **WRONG: 686 orders, 184,954.24.** December is counted twice, with no error. A folder has no idea what a "load" is.
+
+    ### The lakehouse: the same files, with a `COMMIT`
+
+    A lakehouse adds a **catalog** that records which files make up the table, version by version:
+    """)
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    l11_lakehouse = mo.sql(
+        f"""
+        ATTACH 'ducklake:{FILES}/lakehouse.ducklake' AS lakehouse
+            (DATA_PATH '{FILES}/lakehouse/', DATA_INLINING_ROW_LIMIT 0);
+        CREATE TABLE lakehouse.orders AS SELECT * FROM shop.orders;
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    December again, this time as a transaction that **replaces** it:
+    """)
+    return
+
+
+@app.cell
+def _(duck_db, mo):
+    l11_reload = mo.sql(
+        f"""
+        BEGIN;
+        DELETE FROM lakehouse.orders WHERE month(orderDate) = 12;
+        INSERT INTO lakehouse.orders SELECT * FROM shop.orders WHERE month(orderDate) = 12;
+        COMMIT;
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ### Data tests: find it before the dashboard does
+
+    A **data test** is a query that returns the rows breaking a rule, or the difference from the source (**reconciliation**). 0 = pass. The same four tests on both copies:
+    """)
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    l11_tests = mo.sql(
+        f"""
+        WITH checks AS (
+            SELECT 'lake' AS place, * FROM read_parquet('{FILES}/lake/*/*.parquet', hive_partitioning = true)
+            UNION ALL BY NAME
+            SELECT 'lakehouse' AS place, * FROM lakehouse.orders
+        )
+        SELECT place,
+               count(*) - count(DISTINCT orderID)                                           AS unique_order_id,
+               count(*) FILTER (WHERE customerID IS NULL)                                   AS not_null_customer,
+               count(*) FILTER (WHERE status NOT IN ('completed', 'returned', 'cancelled')) AS accepted_status,
+               sum(orderTotal) FILTER (WHERE status = 'completed')
+                 - (SELECT sum(orderTotal) FROM shop.orders WHERE status = 'completed')     AS revenue_vs_source
+        FROM checks
+        GROUP BY place
+        ORDER BY place
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    The lake fails two tests: **86** duplicate orders, revenue **27,875.83** too high. The lakehouse passes all four. **dbt** does the same at work: SQL files for the layers, built in order, with tests that run before anyone sees a dashboard.
+
+    ### Time travel: every commit is a version
+
+    Someone deletes every completed order, and it's committed:
+    """)
+    return
+
+
+@app.cell
+def _(duck_db, mo):
+    l11_mistake = mo.sql(
+        f"""
+        DELETE FROM lakehouse.orders WHERE status = 'completed'
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell
+def _(duck_db, mo):
+    l11_time_travel = mo.sql(
+        f"""
+        SELECT 'now' AS read_as, count(*) AS orders,
+               sum(orderTotal) FILTER (WHERE status = 'completed') AS completed_revenue
+        FROM lakehouse.orders
+        UNION ALL
+        SELECT 'version 2', count(*), sum(orderTotal) FILTER (WHERE status = 'completed')
+        FROM lakehouse.orders AT (VERSION => 2)
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    **71** orders are left, but version 2 (after the reload, before the mistake) still has all **600** and 157,078.41. You can copy the rows back from there.
+
+    ### In the cloud, you pay for what a query reads
+
+    BigQuery's on-demand price is per byte **read**. A monthly revenue report needs only `status` and `orderTotal` (the month is in the lake's folder names). What share of the lake's bytes is that?
+    """)
+    return
+
+
+@app.cell
+def _(FILES, duck_db, mo):
+    l11_bytes = mo.sql(
+        f"""
+        SELECT sum(total_compressed_size) AS select_star_bytes,
+               sum(total_compressed_size) FILTER (WHERE path_in_schema IN ('status', 'ordertotal')) AS report_bytes,
+               round(100.0 * report_bytes / select_star_bytes, 1) AS report_pct
+        FROM parquet_metadata('{FILES}/lake/*/data_0.parquet')
+        """,
+        engine=duck_db,
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    About **21%**: on a 10 TB table, paying for roughly 2 TB instead of 10, for the same answer. Name the columns you need and filter on the partition column. `LIMIT` doesn't make `SELECT *` cheaper.
+
+    > **A number is only as good as the way it got there.**
+
+    *Source: Lecture 11 notes, Parts 1–6 (`lecture_11/lecture-11-notes.md`).*
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ## Which tool for which job
+
+    | You need to… | Use | Lecture |
+    |---|---|---|
+    | record what happens in the business, many users, strict rules | PostgreSQL | 2, 10 |
+    | store things that are naturally one document and change shape | MongoDB | 9 |
+    | analyse files, or a big copy, alone on your laptop | DuckDB on Parquet | 8 |
+    | give the whole company one place for its reports | a data warehouse, or a lakehouse | 11 |
+    | make a frequent query on a big table faster | read the plan, rewrite the query, then maybe an index | 7 |
+    | agree on what "revenue" means | a view (or a mart) | 10, 11 |
+    | trust a copy | data tests, and a total you already know | 8, 11 |
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ## Your turn: a small data warehouse
+
+    A short practice, like Lecture 11's demo: turn one Parquet file into a DuckDB warehouse, raw → staging → marts, in one SQL script.
+
+    The task: `tasks/shop-warehouse/task.md`.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(mo):
+    mo.md(r"""
+    ## The one idea across all eleven lectures
 
     Lecture 2 showed the database saying **no**: constraints, loud errors. Every lecture since showed the other kind of wrong, where the database says **yes** to a wrong question:
 
@@ -2636,9 +3934,18 @@ def _(mo):
     | 6 | `last_value` with the default frame | latest order = this order | 177.00 for Lusine |
     | 6 | the NULL partition | top salesperson has no name | Ani, 91 |
 
-    None of them threw an error. Every one returned a table that looked completely normal.
+    | 7 | a function on an indexed column | the right June total | right, but reading the whole table: 5,000 pages, not 260 |
+    | 8 | money read from a CSV | the total | a `DOUBLE`; money is `DECIMAL` |
+    | 8 | a column renamed half-way | 600 orders, 73,197.63 | 177,770.91 |
+    | 8 | a value pasted into SQL | a search by last name | all 30 customers |
+    | 9 | numbers stored as text | 25 orders over 1,000 | 39 |
+    | 10 | `UPDATE` without `WHERE` | Audio prices raised | all 37 products |
+    | 10 | a stored result | revenue 157,078.41 | 158,178.41 after a new sale |
+    | 11 | a load that ran twice | revenue 184,954.24 | 157,078.41 |
 
-    **The checks that catch them**, the same ones every lecture used:
+    None of them threw an error. Every one returned a result that looked completely normal.
+
+    **The checks that catch them**, the same ones all along:
 
     - **Check against ground truth you already have**: 600 orders, 529 completed, 157,078.41, Levon and Astghik, the Chair, 181 online orders.
     - **Compare row counts**: `count(*)` vs `count(column)` (NULLs, outer joins); `count(*)` vs `count(DISTINCT key)` after a join (fan-out); rows in = rows out for windows.
@@ -2647,6 +3954,11 @@ def _(mo):
     - **Totals must add back up**: buckets, branches, running totals, all to the known total.
     - **All or nothing is suspicious**: a filter that keeps every row or no rows isn't filtering what you think.
     - **Read the columns you computed**: a sort column that isn't sorted, a "latest" equal to the current value, a name that is blank.
+
+    - **After every move of data, compare a count *and* a total with the source.** One of them alone isn't enough.
+    - **Before a change, `BEGIN`.** Read the row count, then `COMMIT` or `ROLLBACK`.
+    - **Slow? Read the plan** before adding anything: `Index Cond` or `Filter`, how many pages, estimated against actual rows.
+    - **Ask of every copy: as of when?**
 
     An AI assistant will write any of these queries fluently, whether the logic is right or not. Knowing which number to check is the skill.
     """)
