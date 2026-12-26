@@ -119,11 +119,11 @@ About 15 minutes, on your own laptop, without AI tools:
 
 | Part | Weight |
 |---|---|
-| Business questions and correct answers (R11), checked at the exam and against your tests | 15% |
-| Data (D1–D7), SQL quality and data model (R2, R3) | 15% |
-| Data tests, rerunnable, runs without the source (R4–R6) | 10% |
-| README and repository (R9, R10) | 10% |
-| Exam: explanation and live change | 50% |
+| Business questions and correct answers (R11), checked at the exam and against your tests | 10% |
+| Data (D1–D7), SQL quality and data model (R2, R3) | 10% |
+| Data tests, rerunnable, runs without the source (R4–R6) | 5% |
+| README and repository (R9, R10) | 5% |
+| Exam: explanation and live change | 70% |
 
 ## Hand-in
 
